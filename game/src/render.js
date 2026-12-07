@@ -1,5 +1,6 @@
 // 画布渲染:球场、球门、球员、球、记分牌、标题、进球横幅、终场结算。
 // 只读比赛状态,不改任何逻辑;人群用固定种子生成,截图稳定。
+// 第 4 轮是新会话全量重写:画面与第 3 轮一致。
 import { BALL, HUD_HEIGHT, KEEPER, PITCH, PLAYER, VIEW, mulberry32 } from './config.js';
 import { formatClock, matchResult } from './physics.js';
 
@@ -164,7 +165,6 @@ export function createRenderer(canvas) {
   }
 
   function drawKeeper(entity, mainColor, darkColor) {
-    // 影子。
     ctx.fillStyle = 'rgba(0,0,0,0.28)';
     ctx.beginPath();
     ctx.ellipse(entity.x, entity.y + KEEPER.radius - 3, KEEPER.radius, 5, 0, 0, Math.PI * 2);
@@ -191,7 +191,6 @@ export function createRenderer(canvas) {
   }
 
   function drawPlayer(entity, mainColor, darkColor, label, now = 0) {
-    // 影子。
     ctx.fillStyle = 'rgba(0,0,0,0.28)';
     ctx.beginPath();
     ctx.ellipse(entity.x, entity.y + PLAYER.radius - 3, PLAYER.radius, 5, 0, 0, Math.PI * 2);

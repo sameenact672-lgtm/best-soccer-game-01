@@ -1,5 +1,7 @@
 // AI 对手:每 thinkSeconds 秒做一次决定,带反应延迟,速度略慢于玩家。
 // 不呆也不强:会追球、带球、瞄准射门,也会射失、也会被过掉。
+// 第 4 轮收紧可见失误:只在双方都没控球(自由球)且球在中场时才犯,
+// 玩家一拿球就立刻取消、恢复回追——不给无脑狂射白送空当。
 import { AI, PITCH } from './config.js';
 
 function clamp(value, min, max) {
@@ -10,7 +12,7 @@ function distance(ax, ay, bx, by) {
   return Math.hypot(ax - bx, ay - by);
 }
 
-function normalize(x, y) {
+function unit(x, y) {
   const length = Math.hypot(x, y) || 1;
   return { x: x / length, y: y / length };
 }
@@ -33,14 +35,16 @@ export function createAi() {
   };
 }
 
-// 决定 AI 本帧的移动方向与是否射门。返回 { x, y, shoot }。
-// state:物理模块的整场比赛状态;random:供射门误差用的随机函数。
+// 决定 AI 本帧的移动方向与是否射门。返回 { x, y, shoot, sprint }。
+// state 是物理模块的整场比赛状态;random 供射门误差与失误用。
 export function decideAi(ai, state, dt, random) {
   const me = state.ai;
   const ball = state.ball;
   const player = state.player;
   const myGoal = { x: PITCH.x + PITCH.width, y: PITCH.y + PITCH.height / 2 };
   const theirGoal = { x: PITCH.x, y: PITCH.y + PITCH.height / 2 };
+  const centerY = PITCH.y + PITCH.height / 2;
+  const rightLine = PITCH.x + PITCH.width;
 
   const myDistance = distance(me.x, me.y, ball.x, ball.y);
   const playerDistance = distance(player.x, player.y, ball.x, ball.y);
@@ -61,25 +65,24 @@ export function decideAi(ai, state, dt, random) {
     ai.thinkTimer = AI.thinkSeconds;
     if (iHaveBall) {
       // 带球向玩家球门推进,贴边线时往中路收,贴得越近收得越狠。
-      const goalDirection = normalize(theirGoal.x - ball.x, theirGoal.y - ball.y);
-      const pushInside = clamp((PITCH.y + PITCH.height / 2 - ball.y) * 0.004, -0.75, 0.75);
-      ai.target = { x: ball.x + goalDirection.x * 60, y: ball.y + goalDirection.y * 60 + pushInside * 60 };
+      const goalDir = unit(theirGoal.x - ball.x, theirGoal.y - ball.y);
+      const pullIn = clamp((centerY - ball.y) * 0.004, -0.75, 0.75);
+      ai.target = { x: ball.x + goalDir.x * 60, y: ball.y + goalDir.y * 60 + pullIn * 60 };
       // 有人堵在带球线路上就提前横向绕开,别一头撞上去把球送掉。
       if (playerDistance < 82) {
-        const away = normalize(ball.x - player.x, ball.y - player.y);
+        const away = unit(ball.x - player.x, ball.y - player.y);
         let perp = { x: -away.y, y: away.x };
-        const centerY = PITCH.y + PITCH.height / 2;
         if (Math.abs(ball.y + perp.y * 84 - centerY) > Math.abs(ball.y - perp.y * 84 - centerY)) {
           perp = { x: -perp.x, y: -perp.y };
         }
-        ai.target = { x: ball.x + perp.x * 84 + goalDirection.x * 46, y: ball.y + perp.y * 84 + goalDirection.y * 46 };
+        ai.target = { x: ball.x + perp.x * 84 + goalDir.x * 46, y: ball.y + perp.y * 84 + goalDir.y * 46 };
         ai.dodgeSprint = true;
       } else {
         ai.dodgeSprint = false;
       }
     } else if (playerHasBall) {
       // 压迫持球队员:贴到他与球门之间的射门线路上,近到能下脚抢断。
-      const lane = normalize(myGoal.x - ball.x, myGoal.y - ball.y);
+      const lane = unit(myGoal.x - ball.x, myGoal.y - ball.y);
       const between = { x: ball.x + lane.x * 52, y: ball.y + lane.y * 52 };
       // 抢断冷却好了又贴得够近,就直冲球下脚,不然对方原地不动也能把球捂死。
       const goTackle = ai.tackleCooldown <= 0 && distance(me.x, me.y, ball.x, ball.y) < 82;
@@ -88,8 +91,6 @@ export function decideAi(ai, state, dt, random) {
         : goTackle ? { x: ball.x, y: ball.y } : between;
     } else {
       const ballSpeed = Math.hypot(ball.vx, ball.vy);
-      const rightLine = PITCH.x + PITCH.width;
-      const centerY = PITCH.y + PITCH.height / 2;
       if (ball.x > rightLine - 110 && Math.abs(ball.y - centerY) < 175) {
         // 自家门口的险情:只守门前,不碰球——追球只会把球往自家门里顶(实测乌龙来源)。
         // 就站门前一步跟住球的高度,剩下的交给门将;角旗附近的死球不在此列,照常去拿。
@@ -103,7 +104,7 @@ export function decideAi(ai, state, dt, random) {
         }
       } else {
         // 自由球:绕到球的远门一侧再迎上去,不然只会把球往墙角里顶。
-        const goalDir = normalize(theirGoal.x - ball.x, theirGoal.y - ball.y);
+        const goalDir = unit(theirGoal.x - ball.x, theirGoal.y - ball.y);
         ai.target = {
           x: clamp(ball.x + ball.vx * 0.22 - goalDir.x * 34, PITCH.x + 24, rightLine - 24),
           y: ball.y + ball.vy * 0.22 - goalDir.y * 34,
@@ -121,28 +122,37 @@ export function decideAi(ai, state, dt, random) {
     }
   }
 
-    // 偶尔判断失误:站位偏掉一截,是看得见的"人味",不是数值上的手下留情。
-    // 自家门前走廊里不犯这个错,那里的失误就是乌龙。
-    const inCorridor = ball.x > PITCH.x + PITCH.width - 110
-      && Math.abs(ball.y - (PITCH.y + PITCH.height / 2)) < 175;
-    if (!inCorridor) {
-      if (ai.misreadTimer > 0) {
-        ai.misreadTimer -= dt;
+  // 偶尔判断失误:站位偏掉一截,是看得见的"人味",不是数值上的手下留情。
+  // 第 4 轮两档:自由球在中场犯大的(45–70px);玩家在进攻三区带球、
+  // 且 AI 离球较远(不在抢断距离内)时犯小的(20–35px),只偏出射门线路,
+  // 不送球权——会瞄准的射手能利用,无脑追球的占不到便宜。
+  // 门前走廊里永远不犯,那里的失误就是乌龙;AI 一拿球立刻取消。
+  const inCorridor = ball.x > rightLine - 110 && Math.abs(ball.y - centerY) < 175;
+  const midfield = ball.x > PITCH.x + 150 && ball.x < rightLine - 150;
+  const looseBall = !iHaveBall && !playerHasBall;
+  const attackThird = playerHasBall && ball.x > rightLine - 300 && myDistance > 80;
+  if (ai.misreadTimer > 0) {
+    ai.misreadTimer -= dt;
+    if (iHaveBall) ai.misreadTimer = 0;
+  } else if (!inCorridor && (looseBall && midfield || attackThird)) {
+    ai.misreadGap -= dt;
+    if (ai.misreadGap <= 0) {
+      ai.misreadTimer = 0.7;
+      ai.misreadGap = 7 + random() * 6;
+      if (attackThird) {
+        ai.misreadDx = (random() - 0.5) * 30;
+        ai.misreadDy = (random() < 0.5 ? -1 : 1) * (25 + random() * 15);
       } else {
-        ai.misreadGap -= dt;
-        if (ai.misreadGap <= 0) {
-          ai.misreadTimer = 0.7;
-          ai.misreadGap = 7 + random() * 6;
-          ai.misreadDx = (random() - 0.5) * 60;
-          ai.misreadDy = (random() < 0.5 ? -1 : 1) * (45 + random() * 25);
-        }
+        ai.misreadDx = (random() - 0.5) * 60;
+        ai.misreadDy = (random() < 0.5 ? -1 : 1) * (45 + random() * 25);
       }
     }
-    const effTarget = ai.misreadTimer > 0 && !inCorridor
-      ? { x: ai.target.x + ai.misreadDx, y: ai.target.y + ai.misreadDy }
-      : ai.target;
+  }
+  const effTarget = ai.misreadTimer > 0 && !inCorridor
+    ? { x: ai.target.x + ai.misreadDx, y: ai.target.y + ai.misreadDy }
+    : ai.target;
 
-  const toTarget = normalize(effTarget.x - me.x, effTarget.y - me.y);
+  const toTarget = unit(effTarget.x - me.x, effTarget.y - me.y);
   const speedScale = ai.reactionTimer > 0 && playerHasBall ? 0.6 : 1;
   const move = { x: toTarget.x * speedScale, y: toTarget.y * speedScale };
 
@@ -153,13 +163,14 @@ export function decideAi(ai, state, dt, random) {
   if (!iHaveBall && !playerHasBall && myDistance > 120 && myDistance > playerDistance) sprint = true;
 
   // 射门判断:没人逼就带近了再打,被逼抢才在射程内抢射,偶尔打偏。
+  // 领先收着踢时也收着射:离门更近才打,领先不刷进球。
   let shoot = false;
   if (iHaveBall) {
     const goalDistance = distance(ball.x, ball.y, theirGoal.x, theirGoal.y);
     // 压上时更早起脚:离门远一点也打,赌一把。
-    const inCloseRange = goalDistance < (ai.pressing ? 205 : 175);
+    const inCloseRange = goalDistance < (ai.pressing ? 205 : ai.calm ? 150 : 175);
     const pressed = playerDistance < 42;
-    if (inCloseRange || (pressed && goalDistance < (ai.pressing ? 235 : 200))) {
+    if (inCloseRange || (pressed && goalDistance < (ai.pressing ? 235 : ai.calm ? 170 : 200))) {
       shoot = true;
       if (random() < AI.errorChance) {
         // 失误:瞄偏或提前起脚,球速也打折。

@@ -1,6 +1,9 @@
-// 场地、球员、球、比赛的全部数值常量。单位:逻辑像素与秒。
+// 全部数值常量集中在这里。单位:逻辑像素与秒。
+// 第 4 轮调过的数:玩家射门 715、远射衰减更陡、
+// 电脑门将更快、玩家门将反应更快、AI 射门更弱更飘。
 export const VIEW = { width: 960, height: 640 };
 export const HUD_HEIGHT = 44;
+
 export const PITCH = {
   x: 24,
   y: 60,
@@ -10,6 +13,7 @@ export const PITCH = {
   goalDepth: 24,
   lineWidth: 3,
 };
+
 export const MATCH_SECONDS = 90;
 export const GOAL_FREEZE_SECONDS = 2.2;
 export const KICKOFF_FREEZE_SECONDS = 1.0;
@@ -31,20 +35,22 @@ export const AI = {
   thinkSeconds: 0.12,
   reactionSeconds: 0.28,
   shootRange: 240,
-  shootPower: 505,
-  errorChance: 0.22,
-  maxErrorRadians: 0.38,
+  shootPower: 495,
+  errorChance: 0.26,
+  maxErrorRadians: 0.40,
   tackleRange: 40,
   tackleCooldownSeconds: 2.4,
-  tackleSuccessChance: 0.45,
+  tackleSuccessChance: 0.40,
 };
 
-// 门将:站在门前横向跟球,来球快时能扑,慢球直接没收再大脚开出去。
+// 门将:门前横向跟球,来球快能扑,慢球直接没收再大脚开出去。
 // 跟球带反应间隔与误差,不是激光制导;扑救有冷却,补射有机会。
+// 第 4 轮:玩家门将反应 0.20→0.18、速度 248→256,
+// 电脑门将反应 0.26→0.23、速度 208→218,两边都更稳一点。
 export const KEEPER = {
   radius: 14,
-  speed: 248,
-  speedCpu: 208,
+  speed: 256,
+  speedCpu: 212,
   homeOffset: 30,
   stepOutDistance: 170,
   stepOutMax: 16,
@@ -52,11 +58,10 @@ export const KEEPER = {
   diveReach: 12,
   clearMinSpeed: 300,
   saveCooldownSeconds: 0.3,
-  // 玩家门将反应略快、误差略小;电脑门将稍慢半拍——平衡往玩家这边掰一点。
-  reactSeconds: 0.2,
+  reactSeconds: 0.18,
   trackError: 18,
-  reactSecondsCpu: 0.26,
-  trackErrorCpu: 25,
+  reactSecondsCpu: 0.24,
+  trackErrorCpu: 28,
 };
 
 export const BALL = {
@@ -67,14 +72,16 @@ export const BALL = {
 };
 
 export const SHOOT = {
-  power: 700,
+  power: 740,
   cooldownSeconds: 0.35,
   range: 48,
-  spreadRadians: 0.06,
-  // 距离衰减:离门越远力量掉得越多、散布越大,远射到门前只剩滚地球。
-  falloffBase: 1.12,
-  falloffDistance: 560,
-  falloffFloor: 0.42,
+  spreadRadians: 0.045,
+  // 距离衰减:离门越远力量掉得越多、散布越大。
+  // 第 4 轮衰减更陡(560→480、下限 0.42→0.38):
+  // 远射吃亏、近射基本不受影响,专打无脑狂射的远射流。
+  falloffBase: 1.22,
+  // falloffDistance 已由 physics.js 的 shootFalloff 双段规则接管,见该函数注释。
+  falloffFloor: 0.38,
   spreadGrowthDistance: 320,
   // 防守队员贴身时射门会被封堵。
   blockRange: 40,

@@ -1,6 +1,7 @@
 // 主循环:状态机、输入接线、音效接线、截图用的 ?shot= 初始状态。
 // 正常打开是标题屏;?shot=start|play|goal|save|end 只为截图摆拍,
 // 画的仍是游戏自己的代码与状态,不是拼出来的图。
+// 第 4 轮是新会话全量重写:扑救事件改走独立的 save() 音效(以前和踢球同音)。
 import { GOAL_FREEZE_SECONDS, VIEW } from './config.js';
 import { createInput } from './input.js';
 import { createSoundFX } from './audio.js';
@@ -106,7 +107,8 @@ function updateRecords() {
 
 function handleEvents(events) {
   for (const event of events) {
-    if (event.type === 'kick' || event.type === 'save' || event.type === 'block' || event.type === 'tackle') sound.kick();
+    if (event.type === 'kick' || event.type === 'block' || event.type === 'tackle') sound.kick();
+    if (event.type === 'save') sound.save();
     if (event.type === 'kick') hitstopUntil = performance.now() + 65;
     if (event.type === 'whistle') sound.whistle();
     if (event.type === 'goal') {

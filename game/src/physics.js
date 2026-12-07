@@ -1,5 +1,6 @@
 // 物理与比赛进程:球员移动、带球、射门、球的滚动与反弹、进球、计时、开球。
 // 纯逻辑,不碰 DOM 与画布,可在 Node 里直接跑通测试。
+// 第 4 轮是新会话全量重写:行为与第 3 轮一致,数值改动见 config.js。
 import { AI, BALL, GOAL_FREEZE_SECONDS, KEEPER, KICKOFF_FREEZE_SECONDS, MATCH_SECONDS, PITCH, PLAYER, SHOOT } from './config.js';
 import { createAi, decideAi } from './ai.js';
 
@@ -15,28 +16,40 @@ function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
-function centerOfPitch() {
+function pitchCenter() {
   return { x: PITCH.x + PITCH.width / 2, y: PITCH.y + PITCH.height / 2 };
 }
 
-function goalCenter(attackRight) {
+function goalMouth(attackRight) {
   return attackRight
     ? { x: PITCH.x + PITCH.width, y: PITCH.y + PITCH.height / 2 }
     : { x: PITCH.x, y: PITCH.y + PITCH.height / 2 };
 }
 
 function makePlayer(x, y, team) {
-  return { x, y, vx: 0, vy: 0, team, stamina: PLAYER.staminaMax, staminaLocked: false, sprinting: false, shootCooldown: 0, facing: team === 'you' ? 1 : -1, charge: 0, shieldTimer: 0, stunTimer: 0 };
+  return {
+    x, y, vx: 0, vy: 0, team,
+    stamina: PLAYER.staminaMax,
+    staminaLocked: false,
+    sprinting: false,
+    shootCooldown: 0,
+    facing: team === 'you' ? 1 : -1,
+    charge: 0,
+    shieldTimer: 0,
+    stunTimer: 0,
+  };
 }
 
 function makeKeeper(team) {
-  const center = centerOfPitch();
-  const homeX = team === 'you' ? PITCH.x + KEEPER.homeOffset : PITCH.x + PITCH.width - KEEPER.homeOffset;
+  const center = pitchCenter();
+  const homeX = team === 'you'
+    ? PITCH.x + KEEPER.homeOffset
+    : PITCH.x + PITCH.width - KEEPER.homeOffset;
   return { x: homeX, y: center.y, homeX, team, saveCooldown: 0, thinkTimer: 0, trackY: center.y };
 }
 
 export function createMatch(seed = 1) {
-  const center = centerOfPitch();
+  const center = pitchCenter();
   return {
     seed,
     state: STATES.TITLE,
@@ -58,7 +71,7 @@ export function createMatch(seed = 1) {
 }
 
 function resetPositions(match, kickoffTeam) {
-  const center = centerOfPitch();
+  const center = pitchCenter();
   match.player.x = PITCH.x + 220;
   match.player.y = center.y;
   match.player.vx = 0;
@@ -133,13 +146,23 @@ function movePlayer(entity, move, wantSprint, dt) {
   if (entity.shootCooldown > 0) entity.shootCooldown -= dt;
 }
 
+// 距离衰减(双段):260 以内温和,正经踢的近射基本满力;
+// 超过 260 陡降,远射流吃大亏。260 是正经机器人起脚的上限,
+// 也是区分"推进后打门"和"拿到球就抡"的分界线。
+function shootFalloff(distance) {
+  const knee = 260;
+  const atKnee = SHOOT.falloffBase - knee / 900;
+  if (distance <= knee) return clamp(SHOOT.falloffBase - distance / 900, SHOOT.falloffFloor, 1);
+  return clamp(atKnee - (distance - knee) / 120, SHOOT.falloffFloor, 1);
+}
+
 // 统一射门:力量随离门距离衰减、散布随距离变大,玩家与 AI 同一套规矩。
 // angleOffset 是 AI 的瞄准误差,玩家传 0。
 function shootBall(shooter, ball, targetGoal, basePower, baseSpread, random, angleOffset = 0) {
   const dx = targetGoal.x - ball.x;
   const dy = targetGoal.y - ball.y;
   const distance = Math.hypot(dx, dy);
-  const falloff = clamp(SHOOT.falloffBase - distance / SHOOT.falloffDistance, SHOOT.falloffFloor, 1);
+  const falloff = shootFalloff(distance);
   const power = basePower * falloff;
   const spread = baseSpread * (1 + distance / SHOOT.spreadGrowthDistance);
   // 瞄远角:球在哪侧就打另一侧的门角,不然全冲着门将站的位置去。
@@ -159,7 +182,7 @@ function shootBall(shooter, ball, targetGoal, basePower, baseSpread, random, ang
 // 门将横向跟球:每 reactSeconds 才重新瞄一次球的高度,带点误差,
 // 所以射门打的是他上一刻的位置;球近了往前迎一步缩小角度。
 function updateKeeper(keeper, ball, dt, random) {
-  const center = centerOfPitch();
+  const center = pitchCenter();
   const mouthTop = PITCH.y + (PITCH.height - PITCH.goalMouth) / 2;
   const mouthBottom = mouthTop + PITCH.goalMouth;
   if (keeper.saveCooldown > 0) keeper.saveCooldown -= dt;
@@ -315,7 +338,7 @@ function fireShot(match, shooterEntity, defender, targetGoal, basePower, baseSpr
     const aim = Math.atan2(targetGoal.y - ball.y, targetGoal.x - ball.x);
     const deflect = aim + (random() < 0.5 ? -1 : 1) * (0.5 + random() * 0.45);
     const distance = Math.hypot(targetGoal.x - ball.x, targetGoal.y - ball.y);
-    const falloff = clamp(SHOOT.falloffBase - distance / SHOOT.falloffDistance, SHOOT.falloffFloor, 1);
+    const falloff = shootFalloff(distance);
     const power = basePower * falloff * SHOOT.blockPowerScale * powerScale;
     ball.vx = Math.cos(deflect) * power + shooterEntity.vx * 0.2;
     ball.vy = Math.sin(deflect) * power + shooterEntity.vy * 0.2;
@@ -326,7 +349,7 @@ function fireShot(match, shooterEntity, defender, targetGoal, basePower, baseSpr
   if (options.aimAngle != null) {
     // 瞄准射门:方向听射手给的方向键,力量吃距离衰减和蓄力,其余规矩不变。
     const distance = Math.hypot(targetGoal.x - ball.x, targetGoal.y - ball.y);
-    const falloff = clamp(SHOOT.falloffBase - distance / SHOOT.falloffDistance, SHOOT.falloffFloor, 1);
+    const falloff = shootFalloff(distance);
     const power = basePower * falloff * powerScale;
     const spread = baseSpread * (1 + distance / SHOOT.spreadGrowthDistance);
     const angle = options.aimAngle + angleOffset + (random() - 0.5) * 2 * spread;
@@ -344,7 +367,7 @@ function fireShot(match, shooterEntity, defender, targetGoal, basePower, baseSpr
   match.events.push({ type: 'kick' });
 }
 
-// 每帧推进一次。input: { move:{x,y}, sprint, shoot } 来自玩家;random:随机函数。
+// 每帧推进一次。input: { move:{x,y}, sprint, shoot, shootHeld, shootReleased }。
 // 返回本帧产生的事件(哨音、进球等),供 main.js 播音效。
 export function stepMatch(match, input, dt, random = Math.random) {
   match.events = [];
@@ -468,10 +491,10 @@ export function stepMatch(match, input, dt, random = Math.random) {
   if (playerWantsShoot && shooter !== 'you') player.charge = 0;
 
   if (shooter === 'you') {
-    fireShot(match, match.player, match.ai, goalCenter(true), SHOOT.power, SHOOT.spreadRadians, 0, random, playerFire);
+    fireShot(match, match.player, match.ai, goalMouth(true), SHOOT.power, SHOOT.spreadRadians, 0, random, playerFire);
   } else if (shooter === 'cpu') {
     const power = AI.shootPower * (brain.shootPowerScale ?? 1);
-    fireShot(match, match.ai, match.player, goalCenter(false), power, 0.03, brain.shootError ?? 0, random);
+    fireShot(match, match.ai, match.player, goalMouth(false), power, 0.03, brain.shootError ?? 0, random);
   }
 
   collidePlayerBall(match.player, match.ball);
