@@ -1,7 +1,9 @@
 // AI 对手:每 thinkSeconds 秒做一次决定,带反应延迟,速度略慢于玩家。
 // 不呆也不强:会追球、带球、瞄准射门,也会射失、也会被过掉。
-// 第 4 轮收紧可见失误:只在双方都没控球(自由球)且球在中场时才犯,
-// 玩家一拿球就立刻取消、恢复回追——不给无脑狂射白送空当。
+// 第 5 轮是本会话全量重写,走位与射门逻辑与第 4 轮一致;另记一笔:
+// 原型里试过"球贴边线时 AI 站位往场内偏 42px",实测 sim 全线崩(正经 0.8:1.6、
+// 挂机 AI 0.6)——AI 会悬在球边 42px 处干等,球滚走了也不去拿,已否决,不采用。
+// 抢断频率与走廊禁令见 physics.js 与 config.js(第 5 轮在那两处改)。
 import { AI, PITCH } from './config.js';
 
 function clamp(value, min, max) {
@@ -50,6 +52,8 @@ export function decideAi(ai, state, dt, random) {
   const playerDistance = distance(player.x, player.y, ball.x, ball.y);
   const iHaveBall = myDistance < 32;
   const playerHasBall = playerDistance < 32;
+  // 玩家带球进了 260 的射程(第 6 轮):防守退半步、失误窗口变大,给起脚留活路。
+  const playerInRange = playerHasBall && distance(ball.x, ball.y, myGoal.x, myGoal.y) < 260;
 
   // 最后 30 秒的情绪:落后就压上,领先就收着踢。
   ai.pressing = state.clock < 30 && state.score.cpu < state.score.you;
@@ -68,6 +72,14 @@ export function decideAi(ai, state, dt, random) {
       const goalDir = unit(theirGoal.x - ball.x, theirGoal.y - ball.y);
       const pullIn = clamp((centerY - ball.y) * 0.004, -0.75, 0.75);
       ai.target = { x: ball.x + goalDir.x * 60, y: ball.y + goalDir.y * 60 + pullIn * 60 };
+      // 第 7 轮:进攻半场贴边线带球时斜插内切,不再沿线直捣门嘴近点——
+      // 轨迹复盘里 AI 的球全是沿边线到近点打空门,门将守不住那个对角线。
+      const wideBand = Math.abs(ball.y - centerY) > 170 && ball.x < PITCH.x + PITCH.width / 2;
+      if (wideBand) {
+        const cutTarget = { x: theirGoal.x, y: centerY + Math.sign(ball.y - centerY) * 70 };
+        const cutDir = unit(cutTarget.x - ball.x, cutTarget.y - ball.y);
+        ai.target = { x: ball.x + cutDir.x * 70, y: ball.y + cutDir.y * 70 };
+      }
       // 有人堵在带球线路上就提前横向绕开,别一头撞上去把球送掉。
       if (playerDistance < 82) {
         const away = unit(ball.x - player.x, ball.y - player.y);
@@ -82,13 +94,20 @@ export function decideAi(ai, state, dt, random) {
       }
     } else if (playerHasBall) {
       // 压迫持球队员:贴到他与球门之间的射门线路上,近到能下脚抢断。
+      // 玩家进了射程就退半步:站位点从 52 退到 84,不把起脚的窗口堵死。
       const lane = unit(myGoal.x - ball.x, myGoal.y - ball.y);
-      const between = { x: ball.x + lane.x * 52, y: ball.y + lane.y * 52 };
-      // 抢断冷却好了又贴得够近,就直冲球下脚,不然对方原地不动也能把球捂死。
-      const goTackle = ai.tackleCooldown <= 0 && distance(me.x, me.y, ball.x, ball.y) < 82;
-      ai.target = ai.reactionTimer > 0
-        ? { x: ball.x - ball.vx * 0.3, y: ball.y - ball.vy * 0.3 }
-        : goTackle ? { x: ball.x, y: ball.y } : between;
+      const standOff = playerInRange ? 84 : 52;
+      const between = { x: ball.x + lane.x * standOff, y: ball.y + lane.y * standOff };
+      // 开球保护期内退到 100px 外:不贴身、不蹭球,让人把第一脚带出来。
+      if (state.kickoffGrace > 0) {
+        ai.target = { x: ball.x + lane.x * 100, y: ball.y + lane.y * 100 };
+      } else {
+        // 抢断冷却好了又贴得够近,就直冲球下脚,不然对方原地不动也能把球捂死。
+        const goTackle = ai.tackleCooldown <= 0 && distance(me.x, me.y, ball.x, ball.y) < 82;
+        ai.target = ai.reactionTimer > 0
+          ? { x: ball.x - ball.vx * 0.3, y: ball.y - ball.vy * 0.3 }
+          : goTackle ? { x: ball.x, y: ball.y } : between;
+      }
     } else {
       const ballSpeed = Math.hypot(ball.vx, ball.vy);
       if (ball.x > rightLine - 110 && Math.abs(ball.y - centerY) < 175) {
@@ -135,11 +154,12 @@ export function decideAi(ai, state, dt, random) {
     ai.misreadTimer -= dt;
     if (iHaveBall) ai.misreadTimer = 0;
   } else if (!inCorridor && (looseBall && midfield || attackThird)) {
-    ai.misreadGap -= dt;
+    // 玩家进了射程,失误来得勤、站得久、偏得大:窗口是真开给持球人的。
+    ai.misreadGap -= dt * (playerInRange ? 3 : 1);
     if (ai.misreadGap <= 0) {
-      ai.misreadTimer = 0.7;
+      ai.misreadTimer = playerInRange ? 1.1 : 0.7;
       ai.misreadGap = 7 + random() * 6;
-      if (attackThird) {
+      if (attackThird && !playerInRange) {
         ai.misreadDx = (random() - 0.5) * 30;
         ai.misreadDy = (random() < 0.5 ? -1 : 1) * (25 + random() * 15);
       } else {
@@ -170,7 +190,10 @@ export function decideAi(ai, state, dt, random) {
     // 压上时更早起脚:离门远一点也打,赌一把。
     const inCloseRange = goalDistance < (ai.pressing ? 205 : ai.calm ? 150 : 175);
     const pressed = playerDistance < 42;
-    if (inCloseRange || (pressed && goalDistance < (ai.pressing ? 235 : ai.calm ? 170 : 200))) {
+    // 第 7 轮:大边位角度太刁时不射——先内切进来再打,贴边撩远角对门将是死角。
+    // 90px 内的贴门补射不在此列,那是抢点不是刁角。
+    const tooWide = Math.abs(ball.y - centerY) > 150 && goalDistance > 90;
+    if (!tooWide && (inCloseRange || (pressed && goalDistance < (ai.pressing ? 235 : ai.calm ? 170 : 200)))) {
       shoot = true;
       if (random() < AI.errorChance) {
         // 失误:瞄偏或提前起脚,球速也打折。

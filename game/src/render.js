@@ -1,6 +1,9 @@
 // 画布渲染:球场、球门、球员、球、记分牌、标题、进球横幅、终场结算。
 // 只读比赛状态,不改任何逻辑;人群用固定种子生成,截图稳定。
-// 第 4 轮是新会话全量重写:画面与第 3 轮一致。
+// 第 5 轮是本会话全量重写:画面与第 4 轮一致,加两处——蓄力时玩家身前画一支
+// 短虚线瞄准箭(顺着当前移动方向),蓄力越满箭越长,射门方向看得见,盲打变少;
+// 开球提示("你开球"/"电脑开球")改成黄色:以前是白色大字,正盖在中圈球的位置上,
+// 按像素找球的打法会把它当成球追,开球就丢球权(种子 41 复盘:开球 2.9 秒即丢球)。
 import { BALL, HUD_HEIGHT, KEEPER, PITCH, PLAYER, VIEW, mulberry32 } from './config.js';
 import { formatClock, matchResult } from './physics.js';
 
@@ -288,6 +291,43 @@ export function createRenderer(canvas) {
     ctx.stroke();
   }
 
+  // 蓄力瞄准箭:按住空格时,从玩家身前沿当前移动方向画一支短虚线箭,
+  // 蓄力越满箭越长;站着不动就顺着朝向画。松开空格就朝箭的方向打。
+  function drawAimArrow(match) {
+    const player = match.player;
+    if (player.charge <= 0.02) return;
+    const speed = Math.hypot(player.vx, player.vy);
+    let dirX = player.facing;
+    let dirY = 0;
+    if (speed > 40) {
+      dirX = player.vx / speed;
+      dirY = player.vy / speed;
+    }
+    const length = 34 + 34 * player.charge;
+    const startX = player.x + dirX * (PLAYER.radius + 4);
+    const startY = player.y + dirY * (PLAYER.radius + 4);
+    const endX = player.x + dirX * (PLAYER.radius + 4 + length);
+    const endY = player.y + dirY * (PLAYER.radius + 4 + length);
+    ctx.save();
+    ctx.strokeStyle = player.charge < 0.85 ? 'rgba(250,204,21,0.9)' : 'rgba(248,113,113,0.95)';
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const headAngle = Math.atan2(dirY, dirX);
+    ctx.beginPath();
+    ctx.moveTo(endX + Math.cos(headAngle) * 10, endY + Math.sin(headAngle) * 10);
+    ctx.lineTo(endX + Math.cos(headAngle + 2.5) * 10, endY + Math.sin(headAngle + 2.5) * 10);
+    ctx.lineTo(endX + Math.cos(headAngle - 2.5) * 10, endY + Math.sin(headAngle - 2.5) * 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
   function drawScoreboard(match) {
     ctx.fillStyle = COLORS.hud;
     ctx.fillRect(0, 0, VIEW.width, HUD_HEIGHT);
@@ -435,6 +475,7 @@ export function createRenderer(canvas) {
         ctx.fillStyle = c < 0.5 ? '#4ade80' : c < 0.85 ? '#facc15' : '#f87171';
         ctx.fillRect(match.player.x - 22, match.player.y - 32, 44 * c, 6);
       }
+      drawAimArrow(match);
       drawKeeper(match.keeperYou, COLORS.keeperYou, COLORS.keeperYouDark);
       drawKeeper(match.keeperCpu, COLORS.keeperCpu, COLORS.keeperCpuDark);
       drawPlayer(match.player, COLORS.you, COLORS.youDark, '你', now);
@@ -442,7 +483,8 @@ export function createRenderer(canvas) {
       if (match.state === 'kickoff') {
         ctx.fillStyle = 'rgba(16,24,40,0.55)';
         ctx.fillRect(0, HUD_HEIGHT, VIEW.width, VIEW.height - HUD_HEIGHT);
-        ctx.fillStyle = COLORS.text;
+        // 开球提示用黄色,不用白色:白字正盖在中圈球上,按像素找球会被它带偏。
+        ctx.fillStyle = COLORS.accent;
         ctx.font = 'bold 34px system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';

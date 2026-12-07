@@ -1,6 +1,8 @@
 // 物理与比赛进程:球员移动、带球、射门、球的滚动与反弹、进球、计时、开球。
 // 纯逻辑,不碰 DOM 与画布,可在 Node 里直接跑通测试。
-// 第 4 轮是新会话全量重写:行为与第 3 轮一致,数值改动见 config.js。
+// 第 5 轮是本会话全量重写:行为与第 4 轮一致,改动见各处注释——
+// 玩家带球粘球(追球不再把球越推越远)、蓄力更耐晃(攒力范围/松手宽限/丢力距离)、
+// AI 抢断降频(冷却 3.2 秒/成功率 0.32)、走廊里 AI 不下脚。
 import { AI, BALL, GOAL_FREEZE_SECONDS, KEEPER, KICKOFF_FREEZE_SECONDS, MATCH_SECONDS, PITCH, PLAYER, SHOOT } from './config.js';
 import { createAi, decideAi } from './ai.js';
 
@@ -35,6 +37,7 @@ function makePlayer(x, y, team) {
     shootCooldown: 0,
     facing: team === 'you' ? 1 : -1,
     charge: 0,
+    chargeAim: null,
     shieldTimer: 0,
     stunTimer: 0,
   };
@@ -66,6 +69,9 @@ export function createMatch(seed = 1) {
     lastScorer: null,
     goalMessage: '',
     kickoffTeam: 'you',
+    // 开球保护(第 6 轮补):玩家开球后 1.2 秒内 AI 不下脚也不贴身,
+    // 人(和像素驱动)有时间完成第一脚触球——种子 52 开球 3.7 秒就丢球的教训。
+    kickoffGrace: 0,
     events: [],
   };
 }
@@ -92,9 +98,16 @@ function resetPositions(match, kickoffTeam) {
   if (kickoffTeam === 'you') {
     match.player.x = center.x - 46;
     match.player.y = center.y;
+    // 开球球直接放持球队员脚下:不用追第一脚,开球即控球(第 6 轮)。
+    match.ball.x = match.player.x + 27;
+    match.ball.y = center.y;
+    match.kickoffGrace = 1.2;
   } else {
     match.ai.x = center.x + 46;
     match.ai.y = center.y;
+    match.ball.x = match.ai.x - 27;
+    match.ball.y = center.y;
+    match.kickoffGrace = 0;
   }
   match.kickoffTeam = kickoffTeam;
 }
@@ -238,8 +251,10 @@ function keeperSave(keeper, ball, random) {
   ball.y = keeper.y + ny * reach;
   const awayDir = keeper.team === 'you' ? 1 : -1;
   ball.vx = awayDir * Math.max(Math.abs(ball.vx) * 0.5, KEEPER.clearMinSpeed);
-  const spillSide = dy !== 0 ? Math.sign(dy) : (random() < 0.5 ? -1 : 1);
-  ball.vy = clamp(ball.vy * 0.3 + spillSide * 230, -340, 340);
+  // 脱手往中路送(第 6 轮):纵向速度朝中线高度拉,球回中场争夺区,
+  // 不贴边线、不正回射手脚下。门将的速度/反应参数一概没动。
+  const centerY = PITCH.y + PITCH.height / 2;
+  ball.vy = clamp((centerY - ball.y) * 2.0 + (random() - 0.5) * 100, -340, 340);
   keeper.saveCooldown = KEEPER.saveCooldownSeconds;
   return true;
 }
@@ -255,9 +270,16 @@ function collidePlayerBall(entity, ball) {
   // 把球顶到球员身前,球跟着球员的速度走:带球的手感就来自这里。
   ball.x = entity.x + nx * minDistance;
   ball.y = entity.y + ny * minDistance;
-  const push = 60;
-  ball.vx = entity.vx * 1.02 + nx * push;
-  ball.vy = entity.vy * 1.02 + ny * push;
+  // 第 5 轮粘球:以前不管谁触球都给球 +60 的向外顶劲,球速比人快一截——
+  // 正后方追球时每碰一下球就往前窜一截,人永远追不上自己的球,球还常被一路
+  // 推到边线带贴着线滚(种子 33 复盘:球在边线带耗掉近半局)。现在玩家触球
+  // 只补 24,球基本粘在脚边;蓄力时完全粘住(球速就等于玩家速度),450ms
+  // 蓄力里球不会晃出射门范围。AI 保持 60,不给它同样的福利。
+  const charging = entity.team === 'you' && entity.charge > 0;
+  const push = entity.team === 'you' ? (charging ? 0 : 24) : 60;
+  const inherit = charging ? 1.0 : 1.02;
+  ball.vx = entity.vx * inherit + nx * push;
+  ball.vy = entity.vy * inherit + ny * push;
   // AI 在自家门前走廊里碰球只许往外带:身体挡球会把球卸掉劲,
   // 不许借身体接触把球往自家门里送(实测乌龙的最后一条路径)。
   if (entity.team === 'cpu') {
@@ -274,6 +296,17 @@ function stepBall(match, dt) {
   const damp = Math.exp(-BALL.friction * dt);
   ball.vx *= damp;
   ball.vy *= damp;
+  // 边线带刹车(第 6 轮):球进了上下边线 55px 的带子就额外吃摩擦、慢下来停住,
+  // 不再贴着边线一路滚——边线带的球谁近谁捡,不把一局耗在追边线球上。
+  if (ball.y < PITCH.y + 55 || ball.y > PITCH.y + PITCH.height - 55) {
+    const brake = Math.exp(-2.4 * dt);
+    ball.vx *= brake;
+    ball.vy *= brake;
+    if (Math.hypot(ball.vx, ball.vy) < 26) {
+      ball.vx = 0;
+      ball.vy = 0;
+    }
+  }
   const speed = Math.hypot(ball.vx, ball.vy);
   if (speed > BALL.maxSpeed) {
     ball.vx = (ball.vx / speed) * BALL.maxSpeed;
@@ -334,7 +367,10 @@ function fireShot(match, shooterEntity, defender, targetGoal, basePower, baseSpr
   const laneLength = Math.hypot(laneX, laneY) || 1;
   const inLane = defenderDistance > 0
     && ((defender.x - ball.x) * laneX + (defender.y - ball.y) * laneY) / (defenderDistance * laneLength) > 0.5;
-  if ((defenderDistance < SHOOT.blockRange && inLane) || defenderDistance < 25) {
+  // 蓄力重炮穿封堵(第 7 轮):蓄力 ≥0.75 出脚的球,线路封堵挡不住,只剩贴身
+  // 25px 的身体挡拆还有效。轨迹复盘 9 射 7 被挡,给肯蓄力的人一条活路;
+  // 点射不吃这一条,无脑狂射照旧被挡。
+  if ((!options.throughBlock && defenderDistance < SHOOT.blockRange && inLane) || defenderDistance < 25) {
     const aim = Math.atan2(targetGoal.y - ball.y, targetGoal.x - ball.x);
     const deflect = aim + (random() < 0.5 ? -1 : 1) * (0.5 + random() * 0.45);
     const distance = Math.hypot(targetGoal.x - ball.x, targetGoal.y - ball.y);
@@ -391,6 +427,7 @@ export function stepMatch(match, input, dt, random = Math.random) {
   }
   if (match.state !== STATES.PLAY) return match.events;
 
+  if (match.kickoffGrace > 0) match.kickoffGrace -= dt;
   match.clock -= dt;
   if (match.clock <= 0) {
     match.clock = 0;
@@ -402,20 +439,21 @@ export function stepMatch(match, input, dt, random = Math.random) {
   // 玩家移动:体力锁在 movePlayer 里处理。
   movePlayer(match.player, input.move, input.sprint, dt);
 
-  // 护球变向:带球时坚定地突然反向(和 0.12 秒前比反了向、且这一帧方向没抖),
+  // 护球变向:带球时坚定地突然反向(和约 0.1 秒前比反了向、且这一帧方向没抖),
   // 短暂护住球、脚下加速,抢断很难捅走。逐帧乱抖不算,那是手忙脚乱不是变向。
+  // 第 6 轮触发判定放宽一点:坚持度 0.7→0.5、反向阈值 -0.4→-0.25、窗口 7→6 帧。
   const player = match.player;
   if (player.shieldTimer > 0) player.shieldTimer -= dt;
   const moveDir = input.move;
   if (moveDir && (moveDir.x !== 0 || moveDir.y !== 0)) {
     const hist = match._dirHist || (match._dirHist = []);
     hist.push({ x: moveDir.x, y: moveDir.y });
-    if (hist.length > 7) hist.shift();
-    if (hist.length >= 7) {
+    if (hist.length > 6) hist.shift();
+    if (hist.length >= 6) {
       const old = hist[0];
       const prev = hist[hist.length - 2];
-      const committed = moveDir.x * prev.x + moveDir.y * prev.y > 0.7;
-      const reversed = moveDir.x * old.x + moveDir.y * old.y < -0.4;
+      const committed = moveDir.x * prev.x + moveDir.y * prev.y > 0.5;
+      const reversed = moveDir.x * old.x + moveDir.y * old.y < -0.25;
       const dNow = Math.hypot(match.ball.x - player.x, match.ball.y - player.y);
       if (committed && reversed && dNow < 36) player.shieldTimer = 0.35;
     }
@@ -444,8 +482,14 @@ export function stepMatch(match, input, dt, random = Math.random) {
   const brain = match.aiBrain;
 
   // AI 抢断:玩家带球、AI 贴上来、冷却好了就下脚,成功就把球捅向自己。
+  // 第 5 轮两处收紧:一是冷却 2.4→3.2 秒、成功率 0.40→0.32,整场成功抢断
+  // 从 9–11 次降到 4–5 次,玩家控球时间从 10 秒级回到 18 秒级;二是自家门前
+  // 走廊里不下脚——捅球方向是朝向 AI 自己的,走廊里下脚等于往自家门里送,
+  // 和身体接触、判断失误的走廊禁令同一条规矩,此前漏了这一处。
   if (brain.tackleCooldown > 0) brain.tackleCooldown -= dt;
-  if (ballDistance < 32 && aiBallDistance < AI.tackleRange && brain.tackleCooldown <= 0) {
+  const ballInOwnCorridor = ball.x > PITCH.x + PITCH.width - 110
+    && Math.abs(ball.y - (PITCH.y + PITCH.height / 2)) < 175;
+  if (ballDistance < 32 && aiBallDistance < AI.tackleRange && brain.tackleCooldown <= 0 && !ballInOwnCorridor && match.kickoffGrace <= 0) {
     brain.tackleCooldown = AI.tackleCooldownSeconds;
     // 护球时难断:刚变向护住球、或站住了用身体隔开,下脚成功率大打折扣。
     let successChance = AI.tackleSuccessChance;
@@ -453,30 +497,43 @@ export function stepMatch(match, input, dt, random = Math.random) {
     else if (!input.move || (input.move.x === 0 && input.move.y === 0)) successChance *= 0.5;
     if (random() < successChance) {
       const d = aiBallDistance || 1;
-      ball.vx = ((match.ai.x - ball.x) / d) * 235 + match.ai.vx * 0.3;
-      ball.vy = ((match.ai.y - ball.y) / d) * 235 + match.ai.vy * 0.3;
-      match.player.shootCooldown = Math.max(match.player.shootCooldown, 0.5);
+      // 捅球往中路送(第 6 轮):解围不往角旗带,七成朝中圈、三成朝 AI 自己,球回中场重新争。
+      const center = pitchCenter();
+      const cd = Math.hypot(center.x - ball.x, center.y - ball.y) || 1;
+      ball.vx = ((center.x - ball.x) / cd) * 0.7 * 235 + ((match.ai.x - ball.x) / d) * 0.3 * 235 + match.ai.vx * 0.3;
+      ball.vy = ((center.y - ball.y) / cd) * 0.7 * 235 + ((match.ai.y - ball.y) / d) * 0.3 * 235 + match.ai.vy * 0.3;
+      // 被断只留 0.35 秒硬直,不再另锁 0.5 秒射门:球已被捅走已是惩罚,
+      // 刚抢回球就想射的蓄力不该直接放空(第 5 轮末调,sim 无影响,只帮蓄力射门)。
       match.player.stunTimer = 0.35;
       match.events.push({ type: 'tackle' });
     }
   }
 
-  // 蓄力射门:按住空格攒力量,松开出脚;方向听出脚那一刻按着的方向键,
-  // 没按方向就照旧瞄门。点按(input.shoot)还是老规矩,立刻出脚。
+  // 蓄力射门(第 6 轮口径):
+  // - 方向在蓄力开始那一刻锁死,之后怎么变向都不改这一脚的方向;
+  // - 边带边蓄、力不丢:球离脚远了只缓慢掉力,不再一晃就清零,
+  //   同帧没抢到出脚也不清零;
+  // - 蓄满自动出脚,不用等松手;松手也出脚;点按也吃当下方向键瞄准。
   const canShoot = ballDistance < SHOOT.range && player.shootCooldown <= 0;
-  if (input.shootHeld && ballDistance < 40 && player.shootCooldown <= 0) {
+  const moveAngle = input.move && (input.move.x !== 0 || input.move.y !== 0)
+    ? Math.atan2(input.move.y, input.move.x)
+    : null;
+  if (input.shootHeld && ballDistance < SHOOT.range && player.shootCooldown <= 0) {
+    if (player.charge <= 0) player.chargeAim = moveAngle;
     player.charge = Math.min(1, player.charge + dt / 0.55);
   }
-  if (ballDistance > 64) player.charge = 0;
+  if (ballDistance > 88) player.charge = Math.max(0, player.charge - dt * 0.5);
   let playerFire = null;
-  if (input.shoot && canShoot) {
-    playerFire = { aimAngle: null, powerScale: 1 };
-  } else if (input.shootReleased && player.charge > 0.05 && canShoot) {
-    const mv = input.move;
-    const hasAim = mv && (mv.x !== 0 || mv.y !== 0);
+  if (player.charge >= 1 && canShoot) {
+    playerFire = { aimAngle: player.chargeAim ?? null, powerScale: 1.15, throughBlock: true };
+    player.charge = 0;
+  } else if (input.shoot && canShoot) {
+    playerFire = { aimAngle: moveAngle, powerScale: 1 };
+  } else if (input.shootReleased && player.charge > 0.05 && ballDistance < 70 && player.shootCooldown <= 0) {
     playerFire = {
-      aimAngle: hasAim ? Math.atan2(mv.y, mv.x) : null,
+      aimAngle: player.chargeAim ?? null,
       powerScale: 0.55 + 0.6 * player.charge,
+      throughBlock: player.charge >= 0.75,
     };
     player.charge = 0;
   }
@@ -488,7 +545,6 @@ export function stepMatch(match, input, dt, random = Math.random) {
   if (playerWantsShoot && aiWantsShoot) shooter = ballDistance <= aiBallDistance ? 'you' : 'cpu';
   else if (playerWantsShoot) shooter = 'you';
   else if (aiWantsShoot) shooter = 'cpu';
-  if (playerWantsShoot && shooter !== 'you') player.charge = 0;
 
   if (shooter === 'you') {
     fireShot(match, match.player, match.ai, goalMouth(true), SHOOT.power, SHOOT.spreadRadians, 0, random, playerFire);

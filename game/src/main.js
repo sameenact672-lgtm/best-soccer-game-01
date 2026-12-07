@@ -1,7 +1,8 @@
 // 主循环:状态机、输入接线、音效接线、截图用的 ?shot= 初始状态。
 // 正常打开是标题屏;?shot=start|play|goal|save|end 只为截图摆拍,
 // 画的仍是游戏自己的代码与状态,不是拼出来的图。
-// 第 4 轮是新会话全量重写:扑救事件改走独立的 save() 音效(以前和踢球同音)。
+// 第 5 轮是本会话全量重写,流程与第 4 轮一致:扑救事件走独立的 save() 音效,
+// 蓄力瞄准箭由 render.js 在 charge > 0.02 时画出,这里只负责把输入原样传给物理层。
 import { GOAL_FREEZE_SECONDS, VIEW } from './config.js';
 import { createInput } from './input.js';
 import { createSoundFX } from './audio.js';
