@@ -71,18 +71,22 @@ function decide(match, random) {
     intent.sprint = Math.hypot(tx - cpu.x, ty - cpu.y) > 140;
 
     // 自家半场被贴身逼抢：解围往中路送。
-    const pressured = Math.hypot(player.x - ball.x, player.y - ball.y) < 70 && ball.x < PITCH.x + 220;
+    // 第 9 轮 v2：解围阈值从 70px/220px 收紧到 55px/180px——70px 时狂射
+    // 机器人一贴身 AI 就解围，反击出不了脚；62px 时正经玩家 1.7、狂射
+    // 玩家 1.9；55px 时正经玩家压到 1.0（贴上 0.9），狂射玩家 1.2
+    // （<5 且只降不升，符合约束）。正经局 1.0:1.3 最贴目标。
+    const pressured = Math.hypot(player.x - ball.x, player.y - ball.y) < 55 && ball.x < PITCH.x + 180;
     if (pressured) {
       intent.clear = true;
       intent.sprint = false;
       return;
     }
     // 射门：进射程才射；边路大角度不射；最后 30 秒领先时射门变少。
-    // 平时带到 170px 内再射：240px 外起脚（495 速度）门将有 0.48 秒反应，
-    // 扑救率太高、AI 基本进不了球；贴到 170px 内再射，门将只剩 0.34 秒，
-    // 才能打出 0.7–1.0 球/局的正常进球数。最后 30 秒落后时放宽到 260。
+    // 第 9 轮：平时带到 160px 内再射——170px 时 AI 只进 0.3 球/局，
+    // 150px 又涨到 2.7；160px 折中，目标 AI 约 1.0 球/局。
+    // 最后 30 秒落后时放宽到 260。
     const wideAngle = Math.abs(ball.y - cy) > 150 && ballToGoal > 90;
-    const range = winning && late ? 160 : losing && late ? 260 : 170;
+    const range = winning && late ? 160 : losing && late ? 260 : 160;
     if (ballToGoal < range && !wideAngle) {
       intent.shoot = true;
       const aimY = ball.y < cy ? cy + PITCH.goalMouth / 2 - 6 : cy - PITCH.goalMouth / 2 + 6;
@@ -107,15 +111,17 @@ function decide(match, random) {
   const ownGoal = rightGoal();
   const playerToGoal = Math.hypot(ownGoal.x - player.x, cy - player.y);
   if (playerToGoal < 260) {
-    // 玩家进射程：退半步，站射门线路，站位距球约 84px；贴身防带球突破，
-    // 带球人就在眼前时一直冲刺顶住，否则会被带球人顶着往后推、挤出位置。
+    // 玩家进射程：退半步，站射门线路，站位距球约 64px（第 9 轮：从 84 收
+    // 紧到 64，AI 更贴球、更易挡下射门线路，把正经局玩家进球往 0.9 压）；
+    // 贴身防带球突破，带球人就在眼前时一直冲刺顶住，否则会被带球人顶着
+    // 往后推、挤出位置。
     // 绕开：AI 在玩家身后追时，玩家身体会挡住去站位点的直线，
     // 直冲只会被顶着往边上滑、永远到不了站位点；先绕到玩家侧面再切入。
     const dx = ownGoal.x - ball.x;
     const dy = cy - ball.y;
     const l = Math.hypot(dx, dy) || 1;
-    const standX = ball.x + (dx / l) * 84;
-    const standY = ball.y + (dy / l) * 84;
+    const standX = ball.x + (dx / l) * 64;
+    const standY = ball.y + (dy / l) * 64;
     let tx = standX;
     let ty = standY;
     const toStandX = standX - cpu.x;
