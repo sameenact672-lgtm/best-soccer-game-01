@@ -1,188 +1,241 @@
-// 主循环:状态机、输入接线、音效接线、截图用的 ?shot= 初始状态。
-// 正常打开是标题屏;?shot=start|play|goal|save|end 只为截图摆拍,
-// 画的仍是游戏自己的代码与状态,不是拼出来的图。
-// 第 5 轮是本会话全量重写,流程与第 4 轮一致:扑救事件走独立的 save() 音效,
-// 蓄力瞄准箭由 render.js 在 charge > 0.02 时画出,这里只负责把输入原样传给物理层。
-import { GOAL_FREEZE_SECONDS, VIEW } from './config.js';
+// main.js — 主循环与状态机：接线输入、物理、渲染、音效、播报。
+// ?seed=N 复现对局；?shot=start|play|goal|save|end 定格预置帧供截图，
+// 预置帧只渲染不推进，画面不随时间漂移。
+import { VIEW } from './config.js';
+import { createMatch, startMatch, stepMatch, STATES } from './physics.js';
+import { drawGame } from './render.js';
+import { createAudio } from './audio.js';
 import { createInput } from './input.js';
-import { createSoundFX } from './audio.js';
-import { STATES, createMatch, formatClock, startMatch, stepMatch } from './physics.js';
-import { createRenderer } from './render.js';
+
+const DT = 1 / 60;
+const params = new URLSearchParams(location.search);
+const seedParam = Number(params.get('seed') || 0);
+const shotParam = params.get('shot') || '';
+const baseSeed = seedParam > 0 ? seedParam : (Date.now() % 100000) + 1;
 
 const canvas = document.getElementById('game');
-const statusLine = document.getElementById('status');
 canvas.width = VIEW.width;
 canvas.height = VIEW.height;
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
 
-const params = new URLSearchParams(window.location.search);
-const seed = Number(params.get('seed') || 1);
-const match = createMatch(seed);
+const audio = createAudio();
 const input = createInput();
-const sound = createSoundFX();
-const renderer = createRenderer(canvas);
 input.attach(window);
 
-function announce(text) {
-  if (statusLine) statusLine.textContent = text;
-}
+let match = createMatch(baseSeed);
+let prevState = match.state;
+let shotMode = false;
 
-function applyShotPreset() {
-  const shot = params.get('shot');
-  if (!shot) return;
-  if (shot === 'start') {
-    match.state = STATES.TITLE;
-  } else if (shot === 'play') {
-    startMatch(match);
-    match.state = STATES.PLAY;
-    match.clock = 47;
-    match.score = { you: 1, cpu: 0 };
-    // 组织进攻帧:带球直面防守队员,球门在前方,跑位和路线一眼看懂。
-    match.player.x = 430;
-    match.player.y = 318;
-    match.ai.x = 605;
-    match.ai.y = 296;
-    match.ball.x = 466;
-    match.ball.y = 320;
-    match.ball.vx = 150;
-    match.ball.vy = 6;
-    match.ball.trail = [
-      { x: 418, y: 316 },
-      { x: 434, y: 318 },
-      { x: 450, y: 319 },
-    ];
-  } else if (shot === 'goal') {
-    startMatch(match);
-    match.state = STATES.GOAL;
-    match.freezeTimer = GOAL_FREEZE_SECONDS;
-    match.clock = 63;
-    match.score = { you: 1, cpu: 0 };
-    match.goalMessage = 'GOAL! 你进啦!';
-    match.lastScorer = 'you';
-    match.player.x = 820;
-    match.player.y = 300;
-    match.ai.x = 640;
-    match.ai.y = 380;
-    match.ball.x = 900;
-    match.ball.y = 342;
-  } else if (shot === 'save') {
-    startMatch(match);
-    match.state = STATES.PLAY;
-    match.clock = 58;
-    match.score = { you: 1, cpu: 0 };
-    match.player.x = 215;
-    match.player.y = 285;
-    match.ai.x = 520;
-    match.ai.y = 420;
-    match.keeperYou.x = 58;
-    match.keeperYou.y = 302;
-    match.ball.x = 98;
-    match.ball.y = 308;
-    match.ball.vx = -520;
-    match.ball.vy = -26;
-  } else if (shot === 'end') {
-    startMatch(match);
-    match.state = STATES.FULL_TIME;
-    match.clock = 0;
-    match.score = { you: 2, cpu: 1 };
-    match.stats = { shotsYou: 7, shotsCpu: 5, savesYou: 3, savesCpu: 4 };
-    match.records = { streak: 2, best: 3 };
-  }
-}
+const STREAK_KEY = 'soccer-streak-v1';
 
-let hitstopUntil = 0;
-let slowmoUntil = 0;
-
-function updateRecords() {
+function loadStreak() {
   try {
-    const raw = localStorage.getItem('soccer-records');
-    const rec = raw ? JSON.parse(raw) : { streak: 0, best: 0 };
-    const diff = match.score.you - match.score.cpu;
-    rec.streak = diff > 0 ? rec.streak + 1 : 0;
-    rec.best = Math.max(rec.best, diff);
-    localStorage.setItem('soccer-records', JSON.stringify(rec));
-    match.records = rec;
+    const raw = localStorage.getItem(STREAK_KEY);
+    if (!raw) return { streak: 0, bestDiff: 0 };
+    const v = JSON.parse(raw);
+    return { streak: v.streak | 0, bestDiff: v.bestDiff | 0 };
   } catch {
-    // 存不了就只显示本局,不挡游戏。
+    return { streak: 0, bestDiff: 0 };
   }
 }
 
-function handleEvents(events) {
-  for (const event of events) {
-    if (event.type === 'kick' || event.type === 'block' || event.type === 'tackle') sound.kick();
-    if (event.type === 'save') sound.save();
-    if (event.type === 'kick') hitstopUntil = performance.now() + 65;
-    if (event.type === 'whistle') sound.whistle();
-    if (event.type === 'goal') {
-      sound.cheer();
-      slowmoUntil = performance.now() + 350;
-      announce(`${match.goalMessage} 比分 ${match.score.you} 比 ${match.score.cpu}`);
-    }
-    if (event.type === 'fulltime') {
-      sound.fullTime();
-      updateRecords();
-      announce(`终场,比分 ${match.score.you} 比 ${match.score.cpu}`);
-    }
+function onFullTime() {
+  const v = loadStreak();
+  const diff = match.score.you - match.score.cpu;
+  if (diff > 0) v.streak += 1;
+  else v.streak = 0;
+  if (diff > v.bestDiff) v.bestDiff = diff;
+  try {
+    localStorage.setItem(STREAK_KEY, JSON.stringify(v));
+  } catch {
+    // 隐私模式下存不了也照常显示本局数据。
+  }
+  match.endStats = { streak: v.streak, bestDiff: v.bestDiff };
+}
+
+function restart() {
+  match = createMatch((Date.now() % 100000) + 1);
+  prevState = match.state;
+  audio.click();
+}
+
+// ?shot= 预置帧：直接摆好一个定格局面，只渲染不推进。
+function buildShotMatch(shot, seed) {
+  const m = createMatch(seed);
+  const cy = 342;
+  if (shot === 'start') return m; // 第一屏：开球阵型 + 操作面板
+  if (shot === 'play') {
+    startMatch(m);
+    m.state = STATES.PLAYING;
+    m.elapsed = 34;
+    m.timeLeft = 56;
+    m.stats = { youShots: 2, cpuShots: 1, youSaves: 0, cpuSaves: 1 };
+    m.player.x = 690;
+    m.player.y = 290;
+    m.player.facingX = 1;
+    m.player.facingY = 0.1;
+    m.cpu.x = 760;
+    m.cpu.y = 330;
+    m.cpu.facingX = -1;
+    m.cpu.facingY = 0;
+    m.keeperCpu.x = 900;
+    m.keeperCpu.y = 330;
+    m.keeperYou.x = 60;
+    m.keeperYou.y = 350;
+    m.ball.owner = 'you';
+    m.ball.x = 712;
+    m.ball.y = 292;
+    m.charging = true;
+    m.chargeTime = 0.3;
+    m.aimLock = { x: 1, y: 0.1 };
+    return m;
+  }
+  if (shot === 'goal') {
+    m.state = STATES.GOAL;
+    m.goalTimer = 1.4;
+    m.goalScorer = 'you';
+    m.score = { you: 1, cpu: 0 };
+    m.elapsed = 41;
+    m.timeLeft = 49;
+    m.stats = { youShots: 3, cpuShots: 1, youSaves: 0, cpuSaves: 1 };
+    m.ball.owner = null;
+    m.ball.x = 928;
+    m.ball.y = 352;
+    m.ball.vx = 0;
+    m.ball.vy = 0;
+    m.player.x = 700;
+    m.player.y = 300;
+    m.cpu.x = 700;
+    m.cpu.y = 380;
+    m.keeperCpu.x = 890;
+    m.keeperCpu.y = 360;
+    m.keeperCpuDive = 0.2;
+    m.shake = 6;
+    return m;
+  }
+  if (shot === 'save') {
+    m.state = STATES.PLAYING;
+    m.elapsed = 52;
+    m.timeLeft = 38;
+    m.stats = { youShots: 4, cpuShots: 2, youSaves: 1, cpuSaves: 1 };
+    m.keeperCpu.x = 880;
+    m.keeperCpu.y = 330;
+    m.keeperCpuDive = 0.2;
+    m.ball.owner = null;
+    m.ball.x = 850;
+    m.ball.y = 318;
+    m.ball.vx = -260;
+    m.ball.vy = 30;
+    m.player.x = 720;
+    m.player.y = 290;
+    m.cpu.x = 760;
+    m.cpu.y = 360;
+    return m;
+  }
+  if (shot === 'end') {
+    m.state = STATES.FULL_TIME;
+    m.elapsed = 90;
+    m.timeLeft = 0;
+    m.score = { you: 3, cpu: 2 };
+    m.stats = { youShots: 9, cpuShots: 7, youSaves: 3, cpuSaves: 2 };
+    m.endStats = { streak: 2, bestDiff: 3 };
+    m.player.x = 480;
+    m.player.y = 300;
+    m.cpu.x = 520;
+    m.cpu.y = 380;
+    return m;
+  }
+  return m;
+}
+
+if (['start', 'play', 'goal', 'save', 'end'].includes(shotParam)) {
+  match = buildShotMatch(shotParam, baseSeed);
+  prevState = match.state;
+  shotMode = true;
+}
+
+function formatClock(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function updateStatus() {
+  if (!statusEl) return;
+  const stateWord =
+    match.state === STATES.MENU
+      ? '点击开始'
+      : match.state === STATES.KICKOFF
+        ? '开球'
+        : match.state === STATES.GOAL
+          ? 'GOAL'
+          : match.state === STATES.FULL_TIME
+            ? '终场'
+            : '比赛中';
+  statusEl.textContent =
+    `比分 ${match.score.you} 比 ${match.score.cpu}，剩余 ${formatClock(match.timeLeft)}，${stateWord}`;
+}
+
+function drainEvents() {
+  for (const e of match.events) {
+    if (e.type === 'kick') audio.kick(e.charge ?? 0.5);
+    else if (e.type === 'save') audio.save();
+    else if (e.type === 'goal') audio.goal();
+    else if (e.type === 'whistle') audio.whistle();
+    else if (e.type === 'block') audio.block();
+    else if (e.type === 'tackle') audio.tackle();
   }
 }
 
-function confirmPressed() {
-  return input.pressed('confirm') || input.pressed('shoot');
-}
-
-let pointerPressed = false;
 input.setPointerHandler(() => {
-  pointerPressed = true;
+  audio.unlock();
+  if (shotMode) return;
+  if (match.state === STATES.MENU) {
+    audio.click();
+    startMatch(match);
+  } else if (match.state === STATES.FULL_TIME) {
+    restart();
+  }
 });
 
-let lastTime = performance.now();
-let lastAnnouncedClock = '';
+window.addEventListener('keydown', () => audio.unlock(), { once: true });
+
+let last = performance.now();
+let acc = 0;
 
 function frame(now) {
-  const dt = Math.min(0.033, Math.max(0.001, (now - lastTime) / 1000));
-  lastTime = now;
-
-  if (match.state === STATES.TITLE) {
-    if (confirmPressed() || pointerPressed) {
-      sound.ensure();
-      startMatch(match);
-      announce('开球!方向键带球,空格射门');
-    }
-  } else if (match.state === STATES.FULL_TIME) {
-    if (input.pressed('restart') || confirmPressed() || pointerPressed) {
-      sound.ensure();
-      startMatch(match);
-      announce('开球!方向键带球,空格射门');
-    }
-  } else if (params.get('shot')) {
-    // 截图摆拍:只渲染预置的那一帧,不步进,构图不许漂。
-  } else if (performance.now() < hitstopUntil) {
-    // 顿帧:出脚后短暂冻住画面,让这一脚"沉"一下,只渲染不步进。
-  } else {
-    const scaledDt = performance.now() < slowmoUntil ? dt * 0.35 : dt;
-    const events = stepMatch(
-      match,
-      {
-        move: input.moveVector(),
-        sprint: input.held('sprint'),
-        shoot: input.pressed('shoot'),
-        shootHeld: input.held('shoot'),
-        shootReleased: input.released('shoot'),
-      },
-      scaledDt,
-    );
-    handleEvents(events);
-    const clockText = formatClock(match.clock);
-    if (clockText !== lastAnnouncedClock) {
-      lastAnnouncedClock = clockText;
-      announce(`比分 ${match.score.you} 比 ${match.score.cpu},剩余 ${clockText}`);
-    }
-  }
-  pointerPressed = false;
-  input.clearPressed();
-  renderer.render(match, now / 1000);
   requestAnimationFrame(frame);
+  const elapsed = Math.min(0.25, (now - last) / 1000);
+  last = now;
+  if (shotMode) {
+    drawGame(ctx, match);
+    updateStatus();
+    return;
+  }
+  if (input.pressed('restart')) restart();
+  if (match.state === STATES.MENU && (input.pressed('shoot') || input.pressed('confirm'))) {
+    audio.click();
+    startMatch(match);
+  }
+  acc += elapsed;
+  let steps = 0;
+  while (acc >= DT && steps < 5) {
+    stepMatch(
+      match,
+      { move: input.moveVector(), sprint: input.held('sprint'), shoot: input.held('shoot') },
+      DT,
+      Math.random,
+    );
+    drainEvents();
+    acc -= DT;
+    steps += 1;
+    if (match.state === STATES.FULL_TIME && prevState !== STATES.FULL_TIME) onFullTime();
+    prevState = match.state;
+  }
+  if (steps === 5) acc = 0;
+  drawGame(ctx, match);
+  updateStatus();
 }
 
-applyShotPreset();
-announce('小小足球 1v1:方向键带球,空格射门,90 秒定胜负');
+updateStatus();
 requestAnimationFrame(frame);

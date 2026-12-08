@@ -1,591 +1,798 @@
-// 物理与比赛进程:球员移动、带球、射门、球的滚动与反弹、进球、计时、开球。
-// 纯逻辑,不碰 DOM 与画布,可在 Node 里直接跑通测试。
-// 第 5 轮是本会话全量重写:行为与第 4 轮一致,改动见各处注释——
-// 玩家带球粘球(追球不再把球越推越远)、蓄力更耐晃(攒力范围/松手宽限/丢力距离)、
-// AI 抢断降频(冷却 3.2 秒/成功率 0.32)、走廊里 AI 不下脚。
-import { AI, BALL, GOAL_FREEZE_SECONDS, KEEPER, KICKOFF_FREEZE_SECONDS, MATCH_SECONDS, PITCH, PLAYER, SHOOT } from './config.js';
-import { createAi, decideAi } from './ai.js';
+// physics.js — 1v1 足球纯逻辑：移动、带球、射门、抢断、门将、进球、计时、开球。
+// 无 DOM，可在 Node/bun 里跑；每步的随机数由调用方传入 random()，便于复现。
+// 玩家攻右门（x 大的一端），AI 攻左门。红线数值只读 config.js，不在这里改。
+import {
+  PITCH,
+  MATCH_SECONDS,
+  GOAL_FREEZE_SECONDS,
+  KICKOFF_FREEZE_SECONDS,
+  PLAYER,
+  AI,
+  KEEPER,
+  BALL,
+  SHOOT,
+  mulberry32,
+} from './config.js';
+import { updateAI } from './ai.js';
 
 export const STATES = {
-  TITLE: 'title',
+  MENU: 'menu',
   KICKOFF: 'kickoff',
-  PLAY: 'play',
+  PLAYING: 'playing',
   GOAL: 'goal',
   FULL_TIME: 'fulltime',
 };
 
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
+// 本文件自己的手感常数（非红线）：加速度、蓄力、硬直、护球窗口。
+const CHARGE_FULL_SECONDS = 0.5; // 蓄满出脚的时间；450ms 左右是重炮门槛
+const STUN_SECONDS = 0.4; // 被断后的短暂硬直
+const SHIELD_SECONDS = 0.6; // 护球变向的保护窗口
+const KICKOFF_PROTECT_SECONDS = 1.2; // 玩家开球后 AI 不抢断不贴球
+const PLAYER_ACCEL = 2400;
+const PLAYER_DECEL = 2000;
+const AI_ACCEL = 2200;
+const BALL_DAMPING = 0.55; // 滚球每秒的自然减速（指数）
+const EDGE_BRAKE = 2.2; // 靠上下边线时的额外刹车
+const EDGE_BAND = 56; // 边线带宽度
+const GOAL_LINE_CLEAR = 90; // 距门线 90px 以内，边线刹车不把球钉死（第 8 轮改动一）
 
-function pitchCenter() {
-  return { x: PITCH.x + PITCH.width / 2, y: PITCH.y + PITCH.height / 2 };
-}
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const norm = (x, y) => {
+  const l = Math.hypot(x, y) || 1;
+  return { x: x / l, y: y / l };
+};
 
-function goalMouth(attackRight) {
-  return attackRight
-    ? { x: PITCH.x + PITCH.width, y: PITCH.y + PITCH.height / 2 }
-    : { x: PITCH.x, y: PITCH.y + PITCH.height / 2 };
-}
+const goalCenterY = () => PITCH.y + PITCH.height / 2;
+const mouthTop = () => goalCenterY() - PITCH.goalMouth / 2;
+const mouthBottom = () => goalCenterY() + PITCH.goalMouth / 2;
+const leftLine = () => PITCH.x;
+const rightLine = () => PITCH.x + PITCH.width;
 
-function makePlayer(x, y, team) {
-  return {
-    x, y, vx: 0, vy: 0, team,
-    stamina: PLAYER.staminaMax,
-    staminaLocked: false,
-    sprinting: false,
-    shootCooldown: 0,
-    facing: team === 'you' ? 1 : -1,
-    charge: 0,
-    chargeAim: null,
-    shieldTimer: 0,
-    stunTimer: 0,
-  };
-}
-
-function makeKeeper(team) {
-  const center = pitchCenter();
-  const homeX = team === 'you'
-    ? PITCH.x + KEEPER.homeOffset
-    : PITCH.x + PITCH.width - KEEPER.homeOffset;
-  return { x: homeX, y: center.y, homeX, team, saveCooldown: 0, thinkTimer: 0, trackY: center.y };
+function makeEntity(x, y, radius) {
+  return { x, y, vx: 0, vy: 0, radius, facingX: 1, facingY: 0 };
 }
 
 export function createMatch(seed = 1) {
-  const center = pitchCenter();
-  return {
+  const match = {
     seed,
-    state: STATES.TITLE,
-    clock: MATCH_SECONDS,
+    random: mulberry32(seed),
+    state: STATES.MENU,
+    elapsed: 0,
+    timeLeft: MATCH_SECONDS,
     score: { you: 0, cpu: 0 },
-    player: makePlayer(PITCH.x + 220, center.y, 'you'),
-    ai: makePlayer(PITCH.x + PITCH.width - 220, center.y, 'cpu'),
-    keeperYou: makeKeeper('you'),
-    keeperCpu: makeKeeper('cpu'),
-    aiBrain: createAi(),
-    stats: { shotsYou: 0, shotsCpu: 0, savesYou: 0, savesCpu: 0 },
-    ball: { x: center.x, y: center.y, vx: 0, vy: 0, trail: [] },
-    freezeTimer: 0,
-    lastScorer: null,
-    goalMessage: '',
+    stats: { youShots: 0, cpuShots: 0, youSaves: 0, cpuSaves: 0 },
+    player: makeEntity(380, goalCenterY(), PLAYER.radius),
+    cpu: makeEntity(580, goalCenterY(), AI.radius),
+    keeperYou: makeEntity(leftLine() + KEEPER.homeOffset, goalCenterY(), KEEPER.radius),
+    keeperCpu: makeEntity(rightLine() - KEEPER.homeOffset, goalCenterY(), KEEPER.radius),
+    ball: { x: 402, y: goalCenterY(), vx: 0, vy: 0, radius: BALL.radius, owner: 'you', lastShooter: null, ignoreTimer: 0 },
     kickoffTeam: 'you',
-    // 开球保护(第 6 轮补):玩家开球后 1.2 秒内 AI 不下脚也不贴身,
-    // 人(和像素驱动)有时间完成第一脚触球——种子 52 开球 3.7 秒就丢球的教训。
-    kickoffGrace: 0,
+    freezeTimer: 0,
+    goalTimer: 0,
+    goalScorer: null,
+    hitStop: 0,
+    shake: 0,
+    protectTimer: 0,
+    shootCooldownYou: 0,
+    shootCooldownCpu: 0,
+    tackleCooldown: 0,
+    challengeCooldown: 0,
+    shotFiredThisFrame: false,
+    charging: false,
+    chargeTime: 0,
+    aimLock: null,
+    playerStun: 0,
+    aiStun: 0,
+    shieldTimer: 0,
+    sprintLocked: false,
+    prevMoveX: 0,
+    prevMoveY: 0,
+    aiIntent: { move: { x: 0, y: 0 }, sprint: false, shoot: false, clear: false, tackle: false, aimX: 0, aimY: 0 },
+    aiThinkTimer: 0,
+    keeperYouTargetY: goalCenterY(),
+    keeperCpuTargetY: goalCenterY(),
+    keeperYouReact: 0,
+    keeperCpuReact: 0,
+    keeperYouError: 0,
+    keeperCpuError: 0,
+    keeperErrorOwner: null,
+    keeperYouDive: 0,
+    keeperCpuDive: 0,
+    keeperYouDiveX: 0,
+    keeperYouDiveY: 0,
+    keeperCpuDiveX: 0,
+    keeperCpuDiveY: 0,
+    keeperYouSaveCd: 0,
+    keeperCpuSaveCd: 0,
     events: [],
   };
+  placeKickoff(match, 'you');
+  match.state = STATES.MENU;
+  return match;
 }
 
-function resetPositions(match, kickoffTeam) {
-  const center = pitchCenter();
-  match.player.x = PITCH.x + 220;
-  match.player.y = center.y;
+// 开球站位：开球方脚下拿球，双方门将站门前。只摆位置，不改比分和时间。
+export function placeKickoff(match, team) {
+  const cy = goalCenterY();
+  match.player.x = 380;
+  match.player.y = cy;
   match.player.vx = 0;
   match.player.vy = 0;
-  match.ai.x = PITCH.x + PITCH.width - 220;
-  match.ai.y = center.y;
-  match.ai.vx = 0;
-  match.ai.vy = 0;
-  for (const keeper of [match.keeperYou, match.keeperCpu]) {
-    keeper.x = keeper.homeX;
-    keeper.y = center.y;
-  }
-  match.ball.x = center.x;
-  match.ball.y = center.y;
+  match.player.facingX = 1;
+  match.player.facingY = 0;
+  match.player.stamina = PLAYER.staminaMax;
+  match.cpu.x = 580;
+  match.cpu.y = cy;
+  match.cpu.vx = 0;
+  match.cpu.vy = 0;
+  match.cpu.facingX = -1;
+  match.cpu.facingY = 0;
+  match.keeperYou.x = leftLine() + KEEPER.homeOffset;
+  match.keeperYou.y = cy;
+  match.keeperYou.vx = 0;
+  match.keeperYou.vy = 0;
+  match.keeperCpu.x = rightLine() - KEEPER.homeOffset;
+  match.keeperCpu.y = cy;
+  match.keeperCpu.vx = 0;
+  match.keeperCpu.vy = 0;
   match.ball.vx = 0;
   match.ball.vy = 0;
-  match.ball.trail = [];
-  if (kickoffTeam === 'you') {
-    match.player.x = center.x - 46;
-    match.player.y = center.y;
-    // 开球球直接放持球队员脚下:不用追第一脚,开球即控球(第 6 轮)。
-    match.ball.x = match.player.x + 27;
-    match.ball.y = center.y;
-    match.kickoffGrace = 1.2;
+  match.ball.lastShooter = null;
+  match.ball.ignoreTimer = 0;
+  if (team === 'you') {
+    match.ball.x = 402;
+    match.ball.y = cy;
+    match.ball.owner = 'you';
   } else {
-    match.ai.x = center.x + 46;
-    match.ai.y = center.y;
-    match.ball.x = match.ai.x - 27;
-    match.ball.y = center.y;
-    match.kickoffGrace = 0;
+    match.ball.x = 558;
+    match.ball.y = cy;
+    match.ball.owner = 'cpu';
   }
-  match.kickoffTeam = kickoffTeam;
+  match.kickoffTeam = team;
+  match.freezeTimer = KICKOFF_FREEZE_SECONDS;
+  match.charging = false;
+  match.chargeTime = 0;
+  match.aimLock = null;
+  match.playerStun = 0;
+  match.aiStun = 0;
+  match.shieldTimer = 0;
+  match.keeperYouDive = 0;
+  match.keeperCpuDive = 0;
+  match.state = STATES.KICKOFF;
 }
 
 export function startMatch(match) {
-  match.score = { you: 0, cpu: 0 };
-  match.stats = { shotsYou: 0, shotsCpu: 0, savesYou: 0, savesCpu: 0 };
-  match.clock = MATCH_SECONDS;
-  match.lastScorer = null;
-  resetPositions(match, 'you');
-  match.state = STATES.KICKOFF;
-  match.freezeTimer = KICKOFF_FREEZE_SECONDS;
+  placeKickoff(match, match.kickoffTeam || 'you');
+}
+
+function finishMatch(match) {
+  match.state = STATES.FULL_TIME;
+  match.timeLeft = 0;
   match.events.push({ type: 'whistle' });
 }
 
-function movePlayer(entity, move, wantSprint, dt) {
-  const moving = move.x !== 0 || move.y !== 0;
-  // 体力做实:见底就锁,锁住期间冲不了,回到 staminaResumeAt 才解锁。
-  const sprinting = wantSprint && moving && !entity.staminaLocked && entity.stamina > 0;
-  let speed = PLAYER.speed * (sprinting ? PLAYER.sprintMultiplier : 1);
-  // 被断后的短硬直:速度只剩三成半,喘一口气才能再动。
-  if (entity.stunTimer > 0) {
-    entity.stunTimer -= dt;
-    speed *= 0.35;
-  }
-  // 护球变向的那一下:借势加速摆脱。
-  if (entity.shieldTimer > 0) speed *= 1.12;
-  // 惯性:速度不是说变就变,起步、急停、变向都要过一个加速过程——体重感来自这里。
-  // 只给玩家:AI 的站位脚本是按直接速度调的,给它惯性会把防守站位冲过头。
-  if (entity.team === 'cpu') {
-    entity.vx = move.x * speed;
-    entity.vy = move.y * speed;
-  } else {
-    const accel = 3000;
-    entity.vx += clamp(move.x * speed - entity.vx, -accel * dt, accel * dt);
-    entity.vy += clamp(move.y * speed - entity.vy, -accel * dt, accel * dt);
-  }
-  entity.x = clamp(entity.x + entity.vx * dt, PITCH.x + PLAYER.radius, PITCH.x + PITCH.width - PLAYER.radius);
-  entity.y = clamp(entity.y + entity.vy * dt, PITCH.y + PLAYER.radius, PITCH.y + PITCH.height - PLAYER.radius);
-  if (move.x !== 0) entity.facing = move.x > 0 ? 1 : -1;
-  if (sprinting) {
-    entity.stamina = Math.max(0, entity.stamina - PLAYER.staminaDrainPerSecond * dt);
-    if (entity.stamina <= 0) entity.staminaLocked = true;
-  } else {
-    entity.stamina = Math.min(PLAYER.staminaMax, entity.stamina + PLAYER.staminaRegenPerSecond * dt);
-    if (entity.staminaLocked && entity.stamina >= PLAYER.staminaResumeAt) entity.staminaLocked = false;
-  }
-  entity.sprinting = sprinting;
-  if (entity.shootCooldown > 0) entity.shootCooldown -= dt;
+function onGoal(match, scorer) {
+  if (scorer === 'you') match.score.you += 1;
+  else match.score.cpu += 1;
+  match.state = STATES.GOAL;
+  match.goalTimer = GOAL_FREEZE_SECONDS;
+  match.goalScorer = scorer;
+  match.ball.vx = 0;
+  match.ball.vy = 0;
+  match.charging = false;
+  match.shake = 14;
+  match.events.push({ type: 'goal', side: scorer });
 }
 
-// 距离衰减(双段):260 以内温和,正经踢的近射基本满力;
-// 超过 260 陡降,远射流吃大亏。260 是正经机器人起脚的上限,
-// 也是区分"推进后打门"和"拿到球就抡"的分界线。
+// 远角方向：球在中线上方就打下角，反之打上角，瞄点收进门柱内侧 6px。
+function farPostDir(ball, goalX) {
+  const cy = goalCenterY();
+  const ty = ball.y < cy ? mouthBottom() - 6 : mouthTop() + 6;
+  return norm(goalX - ball.x, ty - ball.y);
+}
+
+// 距离衰减：两段——320px 内基本满力，越远越弱、散布越大，下限 0.38。
 function shootFalloff(distance) {
-  const knee = 260;
-  const atKnee = SHOOT.falloffBase - knee / 900;
-  if (distance <= knee) return clamp(SHOOT.falloffBase - distance / 900, SHOOT.falloffFloor, 1);
-  return clamp(atKnee - (distance - knee) / 120, SHOOT.falloffFloor, 1);
+  if (distance <= SHOOT.spreadGrowthDistance) return clamp(SHOOT.falloffBase - distance / 1400, SHOOT.falloffFloor, 1);
+  return clamp(SHOOT.falloffBase - distance / 650, SHOOT.falloffFloor, 1);
 }
 
-// 统一射门:力量随离门距离衰减、散布随距离变大,玩家与 AI 同一套规矩。
-// angleOffset 是 AI 的瞄准误差,玩家传 0。
-function shootBall(shooter, ball, targetGoal, basePower, baseSpread, random, angleOffset = 0) {
-  const dx = targetGoal.x - ball.x;
-  const dy = targetGoal.y - ball.y;
-  const distance = Math.hypot(dx, dy);
-  const falloff = shootFalloff(distance);
-  const power = basePower * falloff;
-  const spread = baseSpread * (1 + distance / SHOOT.spreadGrowthDistance);
-  // 瞄远角:球在哪侧就打另一侧的门角,不然全冲着门将站的位置去。
-  const aimY = targetGoal.y + (ball.y <= targetGoal.y ? 1 : -1) * PITCH.goalMouth * 0.3;
-  const angle = Math.atan2(aimY - ball.y, dx) + angleOffset + (random() - 0.5) * 2 * spread;
-  ball.vx = Math.cos(angle) * power + shooter.vx * 0.25;
-  ball.vy = Math.sin(angle) * power + shooter.vy * 0.25;
-  const speed = Math.hypot(ball.vx, ball.vy);
-  if (speed > BALL.maxSpeed) {
-    ball.vx = (ball.vx / speed) * BALL.maxSpeed;
-    ball.vy = (ball.vy / speed) * BALL.maxSpeed;
-  }
-  shooter.shootCooldown = SHOOT.cooldownSeconds;
-  return falloff;
+function shootSpread(distance, charge) {
+  const extra = Math.max(0, distance - SHOOT.spreadGrowthDistance) / 1000;
+  return SHOOT.spreadRadians + extra * 0.12 - charge * 0.015;
 }
 
-// 门将横向跟球:每 reactSeconds 才重新瞄一次球的高度,带点误差,
-// 所以射门打的是他上一刻的位置;球近了往前迎一步缩小角度。
-function updateKeeper(keeper, ball, dt, random) {
-  const center = pitchCenter();
-  const mouthTop = PITCH.y + (PITCH.height - PITCH.goalMouth) / 2;
-  const mouthBottom = mouthTop + PITCH.goalMouth;
-  if (keeper.saveCooldown > 0) keeper.saveCooldown -= dt;
-  keeper.thinkTimer -= dt;
-  if (keeper.thinkTimer <= 0) {
-    const isCpu = keeper.team === 'cpu';
-    keeper.thinkTimer = isCpu ? KEEPER.reactSecondsCpu : KEEPER.reactSeconds;
-    const trackError = isCpu ? KEEPER.trackErrorCpu : KEEPER.trackError;
-    const ballOnMySide = keeper.team === 'you' ? ball.x < center.x + 60 : ball.x > center.x - 60;
-    keeper.trackY = ballOnMySide
-      ? clamp(ball.y + (random() - 0.5) * 2 * trackError, mouthTop - 14, mouthBottom + 14)
-      : center.y;
+// 出脚：算方向、力量、散布、封堵，球变自由球。charge 0..1（AI 射门按 1 算）。
+// 返回 true 表示这脚踢出去了；同帧已有另一脚时返回 false（同帧射门互斥）。
+function fireShot(match, side, charge, aimDir, random) {
+  if (match.shotFiredThisFrame) return false;
+  const ball = match.ball;
+  const isYou = side === 'you';
+  const goalX = isYou ? rightLine() : leftLine();
+  const distance = Math.hypot(goalX - ball.x, goalCenterY() - ball.y);
+  const base = farPostDir(ball, goalX);
+  let dir;
+  if (aimDir && (aimDir.x !== 0 || aimDir.y !== 0)) {
+    const a = norm(aimDir.x, aimDir.y);
+    dir = norm(a.x * 0.65 + base.x * 0.35, a.y * 0.65 + base.y * 0.35);
+  } else {
+    dir = base;
   }
-  const dy = keeper.trackY - keeper.y;
-  const maxStep = (keeper.team === 'cpu' ? KEEPER.speedCpu : KEEPER.speed) * dt;
-  keeper.y += clamp(dy, -maxStep, maxStep);
-  const goalLineX = keeper.team === 'you' ? PITCH.x : PITCH.x + PITCH.width;
-  const advanceDir = keeper.team === 'you' ? 1 : -1;
-  const ballClose = Math.abs(ball.x - goalLineX) < KEEPER.stepOutDistance;
-  const targetX = keeper.homeX + (ballClose ? advanceDir * KEEPER.stepOutMax : 0);
-  const dx = targetX - keeper.x;
-  keeper.x += clamp(dx, -maxStep, maxStep);
-}
+  // 散布：玩家按距离，AI 另有误差模型（见下）。
+  let angle = Math.atan2(dir.y, dir.x);
+  let power;
+  if (isYou) {
+    const spread = shootSpread(distance, charge);
+    angle += (random() * 2 - 1) * spread;
+    power = SHOOT.power * shootFalloff(distance) * (0.7 + 0.6 * charge);
+  } else {
+    if (random() < AI.errorChance) angle += (random() * 2 - 1) * AI.maxErrorRadians;
+    else angle += (random() * 2 - 1) * SHOOT.spreadRadians;
+    power = AI.shootPower * shootFalloff(distance);
+  }
+  dir = { x: Math.cos(angle), y: Math.sin(angle) };
 
-// 门将扑救:球进了扑救范围就挡出去,快球能扑得更远一点。
-// 挡出时横向拨开,不把球正送回射手脚下;扑救有冷却,补射能钻空子。
-function keeperSave(keeper, ball, random) {
-  const dx = ball.x - keeper.x;
-  const dy = ball.y - keeper.y;
-  const distance = Math.hypot(dx, dy);
-  if (distance === 0) return false;
-  if (keeper.saveCooldown > 0) {
-    // 冷却中不算扑救,但身体还在:带球撞上门将会被挡开,别想把球走着推进门。
-    const bodyReach = KEEPER.radius + BALL.radius;
-    if (distance >= bodyReach) return false;
-    const nx = dx / distance;
-    const ny = dy / distance;
-    ball.x = clamp(keeper.x + nx * bodyReach, PITCH.x + BALL.radius, PITCH.x + PITCH.width - BALL.radius);
-    ball.y = keeper.y + ny * bodyReach;
-    const awayDir = keeper.team === 'you' ? 1 : -1;
-    ball.vx = awayDir * Math.max(Math.abs(ball.vx) * 0.3, 120);
-    ball.vy *= 0.5;
-    return false;
+  // 线路封堵：出脚瞬间，防守方站在射门线路走廊内（距射门线 34px 以内、
+  // 在射手与球门之间）就把球挡下；蓄力 >= 0.75 的重炮穿过线路封堵，
+  // 只有贴身 25px 以内的身体能挡下。
+  // 封堵只看出场防守队员；门将不参与线路封堵，靠扑救和身体挡球。
+  const defenders = isYou ? [match.cpu] : [match.player];
+  let blocked = false;
+  for (const d of defenders) {
+    const dx = d.x - ball.x;
+    const dy = d.y - ball.y;
+    const along = dx * dir.x + dy * dir.y;
+    const perp = Math.abs(dx * dir.y - dy * dir.x);
+    const dBall = Math.hypot(dx, dy);
+    const heavy = isYou && charge >= 0.75;
+    if (heavy) {
+      if (dBall <= 25) {
+        blocked = true;
+        break;
+      }
+    } else if (perp <= SHOOT.blockRange && along > -5 && along < 200) {
+      blocked = true;
+      break;
+    }
   }
-  const towardGoalSpeed = keeper.team === 'you' ? -ball.vx : ball.vx;
-  let reach = KEEPER.radius + BALL.radius + 2;
-  if (towardGoalSpeed > KEEPER.diveSpeed) reach += KEEPER.diveReach;
-  if (distance >= reach) return false;
-  const nx = dx / distance;
-  const ny = dy / distance;
-  // 扑救落点不许越过球门线:球从门将身后过来时,别把球"扑"进自家门里。
-  ball.x = clamp(keeper.x + nx * reach, PITCH.x + BALL.radius, PITCH.x + PITCH.width - BALL.radius);
-  ball.y = keeper.y + ny * reach;
-  const awayDir = keeper.team === 'you' ? 1 : -1;
-  ball.vx = awayDir * Math.max(Math.abs(ball.vx) * 0.5, KEEPER.clearMinSpeed);
-  // 脱手往中路送(第 6 轮):纵向速度朝中线高度拉,球回中场争夺区,
-  // 不贴边线、不正回射手脚下。门将的速度/反应参数一概没动。
-  const centerY = PITCH.y + PITCH.height / 2;
-  ball.vy = clamp((centerY - ball.y) * 2.0 + (random() - 0.5) * 100, -340, 340);
-  keeper.saveCooldown = KEEPER.saveCooldownSeconds;
+  if (blocked) {
+    angle += (random() < 0.5 ? -1 : 1) * (0.5 + random() * 0.4);
+    power *= SHOOT.blockPowerScale;
+    match.events.push({ type: 'block', side });
+  }
+  ball.owner = null;
+  ball.vx = Math.cos(angle) * Math.min(power, BALL.maxSpeed);
+  ball.vy = Math.sin(angle) * Math.min(power, BALL.maxSpeed);
+  ball.lastShooter = side;
+  // 出脚后不设穿人窗口：球一碰防守队员就正常偏转一次（见下面偏转块的
+  // 脱离时间），防守强度靠站位不靠穿人。ignoreTimer 只由偏转触发。
+  if (isYou) {
+    match.stats.youShots += 1;
+    match.shootCooldownYou = SHOOT.cooldownSeconds;
+  } else {
+    match.stats.cpuShots += 1;
+    match.shootCooldownCpu = SHOOT.cooldownSeconds;
+  }
+  match.shotFiredThisFrame = true;
+  match.hitStop = 0.065; // 出脚 65ms 顿帧
+  match.events.push({ type: 'kick', side, charge });
   return true;
 }
 
-function collidePlayerBall(entity, ball) {
-  const dx = ball.x - entity.x;
-  const dy = ball.y - entity.y;
-  const distance = Math.hypot(dx, dy);
-  const minDistance = PLAYER.radius + BALL.radius;
-  if (distance >= minDistance || distance === 0) return;
-  const nx = dx / distance;
-  const ny = dy / distance;
-  // 把球顶到球员身前,球跟着球员的速度走:带球的手感就来自这里。
-  ball.x = entity.x + nx * minDistance;
-  ball.y = entity.y + ny * minDistance;
-  // 第 5 轮粘球:以前不管谁触球都给球 +60 的向外顶劲,球速比人快一截——
-  // 正后方追球时每碰一下球就往前窜一截,人永远追不上自己的球,球还常被一路
-  // 推到边线带贴着线滚(种子 33 复盘:球在边线带耗掉近半局)。现在玩家触球
-  // 只补 24,球基本粘在脚边;蓄力时完全粘住(球速就等于玩家速度),450ms
-  // 蓄力里球不会晃出射门范围。AI 保持 60,不给它同样的福利。
-  const charging = entity.team === 'you' && entity.charge > 0;
-  const push = entity.team === 'you' ? (charging ? 0 : 24) : 60;
-  const inherit = charging ? 1.0 : 1.02;
-  ball.vx = entity.vx * inherit + nx * push;
-  ball.vy = entity.vy * inherit + ny * push;
-  // AI 在自家门前走廊里碰球只许往外带:身体挡球会把球卸掉劲,
-  // 不许借身体接触把球往自家门里送(实测乌龙的最后一条路径)。
-  if (entity.team === 'cpu') {
-    const rightLine = PITCH.x + PITCH.width;
-    const centerY = PITCH.y + PITCH.height / 2;
-    if (ball.x > rightLine - 110 && Math.abs(ball.y - centerY) < 190 && ball.vx > 0) {
-      ball.vx *= 0.25;
-    }
-  }
-}
-
-function stepBall(match, dt) {
+// 解围：往中路送，不计射门，不吃封堵。
+function clearBall(match, side, random) {
   const ball = match.ball;
-  const damp = Math.exp(-BALL.friction * dt);
-  ball.vx *= damp;
-  ball.vy *= damp;
-  // 边线带刹车(第 6 轮):球进了上下边线 55px 的带子就额外吃摩擦、慢下来停住,
-  // 不再贴着边线一路滚——边线带的球谁近谁捡,不把一局耗在追边线球上。
-  if (ball.y < PITCH.y + 55 || ball.y > PITCH.y + PITCH.height - 55) {
-    const brake = Math.exp(-2.4 * dt);
-    ball.vx *= brake;
-    ball.vy *= brake;
-    if (Math.hypot(ball.vx, ball.vy) < 26) {
-      ball.vx = 0;
-      ball.vy = 0;
-    }
-  }
-  const speed = Math.hypot(ball.vx, ball.vy);
-  if (speed > BALL.maxSpeed) {
-    ball.vx = (ball.vx / speed) * BALL.maxSpeed;
-    ball.vy = (ball.vy / speed) * BALL.maxSpeed;
-  }
-  ball.x += ball.vx * dt;
-  ball.y += ball.vy * dt;
-
-  // 上下边线反弹。
-  if (ball.y < PITCH.y + BALL.radius) {
-    ball.y = PITCH.y + BALL.radius;
-    ball.vy = Math.abs(ball.vy) * 0.62;
-  }
-  if (ball.y > PITCH.y + PITCH.height - BALL.radius) {
-    ball.y = PITCH.y + PITCH.height - BALL.radius;
-    ball.vy = -Math.abs(ball.vy) * 0.62;
-  }
-
-  const mouthTop = PITCH.y + (PITCH.height - PITCH.goalMouth) / 2;
-  const mouthBottom = mouthTop + PITCH.goalMouth;
-  const inMouth = ball.y > mouthTop && ball.y < mouthBottom;
-
-  // 左右底线:门框内是进球,门框外反弹。
-  if (ball.x < PITCH.x + BALL.radius) {
-    if (inMouth) return 'cpu';
-    ball.x = PITCH.x + BALL.radius;
-    ball.vx = Math.abs(ball.vx) * 0.62;
-  }
-  if (ball.x > PITCH.x + PITCH.width - BALL.radius) {
-    if (inMouth) return 'you';
-    ball.x = PITCH.x + PITCH.width - BALL.radius;
-    ball.vx = -Math.abs(ball.vx) * 0.62;
-  }
-  return null;
+  const tx = PITCH.x + PITCH.width / 2;
+  const ty = goalCenterY() + (random() - 0.5) * 220;
+  const dir = norm(tx - ball.x, ty - ball.y);
+  ball.owner = null;
+  ball.vx = dir.x * 560;
+  ball.vy = dir.y * 560;
+  ball.lastShooter = side;
+  // 解围也不设穿人窗口（同上，ignoreTimer 只由偏转触发）。
+  match.events.push({ type: 'clear', side });
 }
 
-function onGoal(match, scorer) {
-  match.score[scorer] += 1;
-  match.lastScorer = scorer;
-  match.state = STATES.GOAL;
-  match.freezeTimer = GOAL_FREEZE_SECONDS;
-  match.goalMessage = scorer === 'you' ? 'GOAL! 你进啦!' : 'GOAL! 对手进啦';
-  match.events.push({ type: 'goal', scorer });
-  match.ball.vx = 0;
-  match.ball.vy = 0;
+// 让速度矢量以加速度趋近目标速度。
+function approachVelocity(e, tx, ty, accel, dt) {
+  const dx = tx - e.vx;
+  const dy = ty - e.vy;
+  const l = Math.hypot(dx, dy);
+  const step = accel * dt;
+  if (l <= step || l === 0) {
+    e.vx = tx;
+    e.vy = ty;
+  } else {
+    e.vx += (dx / l) * step;
+    e.vy += (dy / l) * step;
+  }
 }
 
-// 出脚:防守方贴身并且站在射门线路上才判封堵,球被挡偏、力量打折;
-// 防守方在射手身后蹭到球不算封堵。否则走统一射门。
-function fireShot(match, shooterEntity, defender, targetGoal, basePower, baseSpread, angleOffset, random, options = {}) {
-  const ball = match.ball;
-  if (shooterEntity.team === 'you') match.stats.shotsYou += 1;
-  else match.stats.shotsCpu += 1;
-  const powerScale = options.powerScale ?? 1;
-  const defenderDistance = Math.hypot(defender.x - ball.x, defender.y - ball.y);
-  const laneX = targetGoal.x - ball.x;
-  const laneY = targetGoal.y - ball.y;
-  const laneLength = Math.hypot(laneX, laneY) || 1;
-  const inLane = defenderDistance > 0
-    && ((defender.x - ball.x) * laneX + (defender.y - ball.y) * laneY) / (defenderDistance * laneLength) > 0.5;
-  // 蓄力重炮穿封堵(第 7 轮):蓄力 ≥0.75 出脚的球,线路封堵挡不住,只剩贴身
-  // 25px 的身体挡拆还有效。轨迹复盘 9 射 7 被挡,给肯蓄力的人一条活路;
-  // 点射不吃这一条,无脑狂射照旧被挡。
-  if ((!options.throughBlock && defenderDistance < SHOOT.blockRange && inLane) || defenderDistance < 25) {
-    const aim = Math.atan2(targetGoal.y - ball.y, targetGoal.x - ball.x);
-    const deflect = aim + (random() < 0.5 ? -1 : 1) * (0.5 + random() * 0.45);
-    const distance = Math.hypot(targetGoal.x - ball.x, targetGoal.y - ball.y);
-    const falloff = shootFalloff(distance);
-    const power = basePower * falloff * SHOOT.blockPowerScale * powerScale;
-    ball.vx = Math.cos(deflect) * power + shooterEntity.vx * 0.2;
-    ball.vy = Math.sin(deflect) * power + shooterEntity.vy * 0.2;
-    shooterEntity.shootCooldown = SHOOT.cooldownSeconds;
-    match.events.push({ type: 'block' });
+function clampToPitch(e) {
+  e.x = clamp(e.x, PITCH.x + e.radius, PITCH.x + PITCH.width - e.radius);
+  e.y = clamp(e.y, PITCH.y + e.radius, PITCH.y + PITCH.height - e.radius);
+}
+
+export function stepMatch(match, input, dt, random) {
+  const rnd = random || match.random;
+  if (match.state === STATES.MENU || match.state === STATES.FULL_TIME) return;
+  match.events = [];
+  if (match.hitStop > 0) {
+    match.hitStop -= dt;
     return;
   }
-  if (options.aimAngle != null) {
-    // 瞄准射门:方向听射手给的方向键,力量吃距离衰减和蓄力,其余规矩不变。
-    const distance = Math.hypot(targetGoal.x - ball.x, targetGoal.y - ball.y);
-    const falloff = shootFalloff(distance);
-    const power = basePower * falloff * powerScale;
-    const spread = baseSpread * (1 + distance / SHOOT.spreadGrowthDistance);
-    const angle = options.aimAngle + angleOffset + (random() - 0.5) * 2 * spread;
-    ball.vx = Math.cos(angle) * power + shooterEntity.vx * 0.25;
-    ball.vy = Math.sin(angle) * power + shooterEntity.vy * 0.25;
-    const speed = Math.hypot(ball.vx, ball.vy);
-    if (speed > BALL.maxSpeed) {
-      ball.vx = (ball.vx / speed) * BALL.maxSpeed;
-      ball.vy = (ball.vy / speed) * BALL.maxSpeed;
-    }
-    shooterEntity.shootCooldown = SHOOT.cooldownSeconds;
-  } else {
-    shootBall(shooterEntity, ball, targetGoal, basePower * powerScale, baseSpread, random, angleOffset);
-  }
-  match.events.push({ type: 'kick' });
-}
+  if (match.shake > 0) match.shake = Math.max(0, match.shake - dt * 30);
 
-// 每帧推进一次。input: { move:{x,y}, sprint, shoot, shootHeld, shootReleased }。
-// 返回本帧产生的事件(哨音、进球等),供 main.js 播音效。
-export function stepMatch(match, input, dt, random = Math.random) {
-  match.events = [];
   if (match.state === STATES.KICKOFF) {
     match.freezeTimer -= dt;
     if (match.freezeTimer <= 0) {
-      match.state = STATES.PLAY;
-      match.events.push({ type: 'whistle' });
+      match.state = STATES.PLAYING;
+      match.protectTimer = match.kickoffTeam === 'you' ? KICKOFF_PROTECT_SECONDS : 0;
     }
-    return match.events;
+    return;
   }
   if (match.state === STATES.GOAL) {
-    match.freezeTimer -= dt;
-    if (match.freezeTimer <= 0) {
-      // 失球一方开球。
-      resetPositions(match, match.lastScorer === 'you' ? 'cpu' : 'you');
-      match.state = STATES.KICKOFF;
-      match.freezeTimer = KICKOFF_FREEZE_SECONDS;
+    match.goalTimer -= dt;
+    if (match.goalTimer <= 0) {
+      if (match.timeLeft <= 0) finishMatch(match);
+      else placeKickoff(match, match.goalScorer === 'you' ? 'cpu' : 'you');
     }
-    return match.events;
+    return;
   }
-  if (match.state !== STATES.PLAY) return match.events;
+  if (match.state !== STATES.PLAYING) return;
 
-  if (match.kickoffGrace > 0) match.kickoffGrace -= dt;
-  match.clock -= dt;
-  if (match.clock <= 0) {
-    match.clock = 0;
-    match.state = STATES.FULL_TIME;
-    match.events.push({ type: 'fulltime' });
-    return match.events;
+  // --- 时钟 ---
+  match.elapsed += dt;
+  match.timeLeft = Math.max(0, MATCH_SECONDS - match.elapsed);
+  match.shotFiredThisFrame = false;
+  if (match.timeLeft <= 0) {
+    finishMatch(match);
+    return;
   }
 
-  // 玩家移动:体力锁在 movePlayer 里处理。
-  movePlayer(match.player, input.move, input.sprint, dt);
+  // --- 计时器 ---
+  if (match.shootCooldownYou > 0) match.shootCooldownYou -= dt;
+  if (match.shootCooldownCpu > 0) match.shootCooldownCpu -= dt;
+  if (match.tackleCooldown > 0) match.tackleCooldown -= dt;
+  if (match.challengeCooldown > 0) match.challengeCooldown -= dt;
+  if (match.protectTimer > 0) match.protectTimer -= dt;
+  if (match.playerStun > 0) match.playerStun -= dt;
+  if (match.aiStun > 0) match.aiStun -= dt;
+  if (match.shieldTimer > 0) match.shieldTimer -= dt;
+  if (match.ball.ignoreTimer > 0) match.ball.ignoreTimer -= dt;
+  if (match.keeperYouSaveCd > 0) match.keeperYouSaveCd -= dt;
+  if (match.keeperCpuSaveCd > 0) match.keeperCpuSaveCd -= dt;
 
-  // 护球变向:带球时坚定地突然反向(和约 0.1 秒前比反了向、且这一帧方向没抖),
-  // 短暂护住球、脚下加速,抢断很难捅走。逐帧乱抖不算,那是手忙脚乱不是变向。
-  // 第 6 轮触发判定放宽一点:坚持度 0.7→0.5、反向阈值 -0.4→-0.25、窗口 7→6 帧。
-  const player = match.player;
-  if (player.shieldTimer > 0) player.shieldTimer -= dt;
-  const moveDir = input.move;
-  if (moveDir && (moveDir.x !== 0 || moveDir.y !== 0)) {
-    const hist = match._dirHist || (match._dirHist = []);
-    hist.push({ x: moveDir.x, y: moveDir.y });
-    if (hist.length > 6) hist.shift();
-    if (hist.length >= 6) {
-      const old = hist[0];
-      const prev = hist[hist.length - 2];
-      const committed = moveDir.x * prev.x + moveDir.y * prev.y > 0.5;
-      const reversed = moveDir.x * old.x + moveDir.y * old.y < -0.25;
-      const dNow = Math.hypot(match.ball.x - player.x, match.ball.y - player.y);
-      if (committed && reversed && dNow < 36) player.shieldTimer = 0.35;
+  const p = match.player;
+  const aiEnt = match.cpu;
+  const ball = match.ball;
+  const move = (input && input.move) || { x: 0, y: 0 };
+  const sprinting = !!(input && input.sprint);
+  const shootHeld = !!(input && input.shoot);
+
+  // --- 玩家移动（带惯性）与体力 ---
+  const moving = Math.hypot(move.x, move.y) > 0.01;
+  if (moving) {
+    p.facingX = move.x / Math.hypot(move.x, move.y);
+    p.facingY = move.y / Math.hypot(move.x, move.y);
+  }
+  const wantSprint = sprinting && moving && p.stamina > 0 && !match.sprintLocked;
+  if (wantSprint) {
+    p.stamina -= PLAYER.staminaDrainPerSecond * dt;
+    if (p.stamina <= 0) {
+      p.stamina = 0;
+      match.sprintLocked = true;
     }
   } else {
-    match._dirHist = [];
+    p.stamina += PLAYER.staminaRegenPerSecond * dt;
+    if (p.stamina > PLAYER.staminaMax) p.stamina = PLAYER.staminaMax;
+    if (match.sprintLocked && p.stamina >= PLAYER.staminaResumeAt) match.sprintLocked = false;
+  }
+  // 护球变向：带球时突然反向，给 0.6 秒护球窗口，更难被断。
+  if (ball.owner === 'you' && moving) {
+    const dot = move.x * match.prevMoveX + move.y * match.prevMoveY;
+    if (dot < -0.5) match.shieldTimer = SHIELD_SECONDS;
+  }
+  match.prevMoveX = move.x;
+  match.prevMoveY = move.y;
+  if (match.playerStun <= 0) {
+    const speed = PLAYER.speed * (wantSprint ? PLAYER.sprintMultiplier : 1) * (match.charging ? 0.85 : 1);
+    const accel = moving ? PLAYER_ACCEL : PLAYER_DECEL;
+    approachVelocity(p, move.x * speed, move.y * speed, accel, dt);
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    clampToPitch(p);
+  } else {
+    approachVelocity(p, 0, 0, PLAYER_DECEL, dt);
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    clampToPitch(p);
   }
 
-  const aiMove = decideAi(match.aiBrain, match, dt, random);
-  movePlayer(match.ai, { x: aiMove.x, y: aiMove.y }, aiMove.sprint, dt);
-  // AI 有自己的速度上限:平时比玩家慢,追防冲刺时高一点,但仍快不过玩家冲刺。
-  // 最后 30 秒落后压上时上限抬一截,领先时收着踢。
-  const capScale = match.aiBrain.pressing ? 1.12 : match.aiBrain.calm ? 0.94 : 1;
-  const aiCap = AI.speed * capScale * (match.ai.sprinting ? AI.sprintMultiplier : 1);
-  const aiSpeed = Math.hypot(match.ai.vx, match.ai.vy);
-  if (aiSpeed > aiCap) {
-    match.ai.vx = (match.ai.vx / aiSpeed) * aiCap;
-    match.ai.vy = (match.ai.vy / aiSpeed) * aiCap;
+  // --- 玩家射门：按住蓄力（头顶蓄力条），松开朝蓄力开始时锁定的方向出脚 ---
+  if (ball.owner === 'you' && match.playerStun <= 0 && match.shootCooldownYou <= 0) {
+    if (shootHeld) {
+      if (!match.charging) {
+        match.charging = true;
+        match.chargeTime = 0;
+        match.aimLock = moving ? { x: move.x, y: move.y } : null;
+      }
+      match.chargeTime += dt;
+      if (match.chargeTime >= CHARGE_FULL_SECONDS) {
+        fireShot(match, 'you', 1, match.aimLock, rnd);
+        match.charging = false;
+        match.chargeTime = 0;
+      }
+    } else if (match.charging) {
+      const charge = clamp(match.chargeTime / CHARGE_FULL_SECONDS, 0, 1);
+      fireShot(match, 'you', charge, match.aimLock, rnd);
+      match.charging = false;
+      match.chargeTime = 0;
+    }
+  } else if (!shootHeld) {
+    match.charging = false;
+    match.chargeTime = 0;
   }
 
-  updateKeeper(match.keeperYou, match.ball, dt, random);
-  updateKeeper(match.keeperCpu, match.ball, dt, random);
-
-  const ball = match.ball;
-  const ballDistance = Math.hypot(ball.x - match.player.x, ball.y - match.player.y);
-  const aiBallDistance = Math.hypot(ball.x - match.ai.x, ball.y - match.ai.y);
-  const brain = match.aiBrain;
-
-  // AI 抢断:玩家带球、AI 贴上来、冷却好了就下脚,成功就把球捅向自己。
-  // 第 5 轮两处收紧:一是冷却 2.4→3.2 秒、成功率 0.40→0.32,整场成功抢断
-  // 从 9–11 次降到 4–5 次,玩家控球时间从 10 秒级回到 18 秒级;二是自家门前
-  // 走廊里不下脚——捅球方向是朝向 AI 自己的,走廊里下脚等于往自家门里送,
-  // 和身体接触、判断失误的走廊禁令同一条规矩,此前漏了这一处。
-  if (brain.tackleCooldown > 0) brain.tackleCooldown -= dt;
-  const ballInOwnCorridor = ball.x > PITCH.x + PITCH.width - 110
-    && Math.abs(ball.y - (PITCH.y + PITCH.height / 2)) < 175;
-  if (ballDistance < 32 && aiBallDistance < AI.tackleRange && brain.tackleCooldown <= 0 && !ballInOwnCorridor && match.kickoffGrace <= 0) {
-    brain.tackleCooldown = AI.tackleCooldownSeconds;
-    // 护球时难断:刚变向护住球、或站住了用身体隔开,下脚成功率大打折扣。
-    let successChance = AI.tackleSuccessChance;
-    if (player.shieldTimer > 0) successChance *= 0.3;
-    else if (!input.move || (input.move.x === 0 && input.move.y === 0)) successChance *= 0.5;
-    if (random() < successChance) {
-      const d = aiBallDistance || 1;
-      // 捅球往中路送(第 6 轮):解围不往角旗带,七成朝中圈、三成朝 AI 自己,球回中场重新争。
-      const center = pitchCenter();
-      const cd = Math.hypot(center.x - ball.x, center.y - ball.y) || 1;
-      ball.vx = ((center.x - ball.x) / cd) * 0.7 * 235 + ((match.ai.x - ball.x) / d) * 0.3 * 235 + match.ai.vx * 0.3;
-      ball.vy = ((center.y - ball.y) / cd) * 0.7 * 235 + ((match.ai.y - ball.y) / d) * 0.3 * 235 + match.ai.vy * 0.3;
-      // 被断只留 0.35 秒硬直,不再另锁 0.5 秒射门:球已被捅走已是惩罚,
-      // 刚抢回球就想射的蓄力不该直接放空(第 5 轮末调,sim 无影响,只帮蓄力射门)。
-      match.player.stunTimer = 0.35;
-      match.events.push({ type: 'tackle' });
+  // --- AI：决策（ai.js）+ 移动 + 射门/解围/抢断 ---
+  updateAI(match, dt, rnd);
+  const intent = match.aiIntent;
+  if (match.aiStun <= 0) {
+    const aiSpeed = AI.speed * (intent.sprint ? AI.sprintMultiplier : 1);
+    approachVelocity(aiEnt, intent.move.x * aiSpeed, intent.move.y * aiSpeed, AI_ACCEL, dt);
+    aiEnt.x += aiEnt.vx * dt;
+    aiEnt.y += aiEnt.vy * dt;
+    clampToPitch(aiEnt);
+    if (Math.hypot(intent.move.x, intent.move.y) > 0.01) {
+      const l = Math.hypot(intent.move.x, intent.move.y);
+      aiEnt.facingX = intent.move.x / l;
+      aiEnt.facingY = intent.move.y / l;
+    }
+  } else {
+    approachVelocity(aiEnt, 0, 0, PLAYER_DECEL, dt);
+    aiEnt.x += aiEnt.vx * dt;
+    aiEnt.y += aiEnt.vy * dt;
+    clampToPitch(aiEnt);
+  }
+  if (intent.clear && ball.owner === 'cpu') {
+    clearBall(match, 'cpu', rnd);
+  } else if (intent.shoot && ball.owner === 'cpu' && match.shootCooldownCpu <= 0) {
+    fireShot(match, 'cpu', 1, { x: intent.aimX, y: intent.aimY }, rnd);
+  }
+  // AI 抢断：贴身 40px 内、冷却好、开球保护期外才下脚；自家门前走廊里不下脚。
+  if (
+    intent.tackle &&
+    ball.owner === 'you' &&
+    match.tackleCooldown <= 0 &&
+    match.protectTimer <= 0 &&
+    match.playerStun <= 0 &&
+    dist(aiEnt, ball) <= AI.tackleRange
+  ) {
+    const inOwnCorridor = ball.x < PITCH.x + 200 && Math.abs(ball.y - goalCenterY()) < 80;
+    if (!inOwnCorridor) {
+      let chance = AI.tackleSuccessChance;
+      if (match.shieldTimer > 0) chance *= 0.4;
+      else if (Math.hypot(p.vx, p.vy) < 30) chance *= 0.6;
+      match.tackleCooldown = AI.tackleCooldownSeconds;
+      if (rnd() < chance) {
+        const pop = norm(ball.x - aiEnt.x, ball.y - aiEnt.y);
+        ball.owner = null;
+        ball.vx = pop.x * 180 + (rnd() - 0.5) * 120;
+        ball.vy = pop.y * 180 + (rnd() - 0.5) * 120;
+        ball.lastShooter = 'cpu';
+        match.playerStun = STUN_SECONDS;
+        match.charging = false;
+        match.events.push({ type: 'tackle', side: 'cpu' });
+      } else {
+        match.aiStun = 0.25; // 下脚落空，自己顿一下
+      }
     }
   }
-
-  // 蓄力射门(第 6 轮口径):
-  // - 方向在蓄力开始那一刻锁死,之后怎么变向都不改这一脚的方向;
-  // - 边带边蓄、力不丢:球离脚远了只缓慢掉力,不再一晃就清零,
-  //   同帧没抢到出脚也不清零;
-  // - 蓄满自动出脚,不用等松手;松手也出脚;点按也吃当下方向键瞄准。
-  const canShoot = ballDistance < SHOOT.range && player.shootCooldown <= 0;
-  const moveAngle = input.move && (input.move.x !== 0 || input.move.y !== 0)
-    ? Math.atan2(input.move.y, input.move.x)
-    : null;
-  if (input.shootHeld && ballDistance < SHOOT.range && player.shootCooldown <= 0) {
-    if (player.charge <= 0) player.chargeAim = moveAngle;
-    player.charge = Math.min(1, player.charge + dt / 0.55);
-  }
-  if (ballDistance > 88) player.charge = Math.max(0, player.charge - dt * 0.5);
-  let playerFire = null;
-  if (player.charge >= 1 && canShoot) {
-    playerFire = { aimAngle: player.chargeAim ?? null, powerScale: 1.15, throughBlock: true };
-    player.charge = 0;
-  } else if (input.shoot && canShoot) {
-    playerFire = { aimAngle: moveAngle, powerScale: 1 };
-  } else if (input.shootReleased && player.charge > 0.05 && ballDistance < 70 && player.shootCooldown <= 0) {
-    playerFire = {
-      aimAngle: player.chargeAim ?? null,
-      powerScale: 0.55 + 0.6 * player.charge,
-      throughBlock: player.charge >= 0.75,
-    };
-    player.charge = 0;
+  // 玩家贴身压迫：AI 带球时玩家撞到球，球被捅松（挑战成功），不是自动断下。
+  if (
+    ball.owner === 'cpu' &&
+    match.challengeCooldown <= 0 &&
+    match.protectTimer <= 0 &&
+    dist(p, ball) < PLAYER.radius + BALL.radius
+  ) {
+    const pop = norm(ball.x - p.x, ball.y - p.y);
+    ball.owner = null;
+    ball.vx = pop.x * 140 + (rnd() - 0.5) * 80;
+    ball.vy = pop.y * 140 + (rnd() - 0.5) * 80;
+    ball.lastShooter = 'you';
+    match.challengeCooldown = 0.8;
   }
 
-  // 射门:同一帧只许一个人出脚,离球近的先——修掉双方同帧射门互相覆盖。
-  const playerWantsShoot = playerFire !== null;
-  const aiWantsShoot = aiMove.shoot && aiBallDistance < SHOOT.range && match.ai.shootCooldown <= 0;
-  let shooter = null;
-  if (playerWantsShoot && aiWantsShoot) shooter = ballDistance <= aiBallDistance ? 'you' : 'cpu';
-  else if (playerWantsShoot) shooter = 'you';
-  else if (aiWantsShoot) shooter = 'cpu';
+  // --- 门将 ---
+  updateKeeper(match, match.keeperYou, true, dt, rnd);
+  updateKeeper(match, match.keeperCpu, false, dt, rnd);
 
-  if (shooter === 'you') {
-    fireShot(match, match.player, match.ai, goalMouth(true), SHOOT.power, SHOOT.spreadRadians, 0, random, playerFire);
-  } else if (shooter === 'cpu') {
-    const power = AI.shootPower * (brain.shootPowerScale ?? 1);
-    fireShot(match, match.ai, match.player, goalMouth(false), power, 0.03, brain.shootError ?? 0, random);
+  // --- 身体对抗：球员、门将互相不能穿过。门将重心稳，被推开得少。
+  // 队友之间不互相顶位（否则 AI 站射门线路时会把自家门将挤出门前）。
+  separateBodies(match.player, match.cpu, 0.5, 0.5);
+  separateBodies(match.player, match.keeperCpu, 0.8, 0.2);
+  separateBodies(match.cpu, match.keeperYou, 0.8, 0.2);
+  clampToPitch(match.player);
+  clampToPitch(match.cpu);
+  clampKeeperZone(match.keeperYou, true);
+  clampKeeperZone(match.keeperCpu, false);
+
+  // --- 球 ---
+  if (ball.owner === 'you') {
+    ball.x = p.x + p.facingX * 22;
+    ball.y = p.y + p.facingY * 22;
+    ball.vx = p.vx;
+    ball.vy = p.vy;
+  } else if (ball.owner === 'cpu') {
+    ball.x = aiEnt.x + aiEnt.facingX * 22;
+    ball.y = aiEnt.y + aiEnt.facingY * 22;
+    ball.vx = aiEnt.vx;
+    ball.vy = aiEnt.vy;
+  } else {
+    // 自由球：自然减速，靠边线有额外刹车（距门线 90px 内不刹停，见改动一）。
+    let damp = Math.exp(-BALL_DAMPING * dt);
+    const nearEdge = ball.y < PITCH.y + EDGE_BAND || ball.y > PITCH.y + PITCH.height - EDGE_BAND;
+    const clearOfGoalLine = ball.x > leftLine() + GOAL_LINE_CLEAR && ball.x < rightLine() - GOAL_LINE_CLEAR;
+    if (nearEdge && clearOfGoalLine) damp *= Math.exp(-EDGE_BRAKE * dt);
+    ball.vx *= damp;
+    ball.vy *= damp;
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+    const speed = Math.hypot(ball.vx, ball.vy);
+
+    // 进球：球整体越过门线且在门嘴范围内。
+    if (ball.x - BALL.radius <= leftLine() && ball.y >= mouthTop() && ball.y <= mouthBottom()) {
+      onGoal(match, 'cpu');
+      return;
+    }
+    if (ball.x + BALL.radius >= rightLine() && ball.y >= mouthTop() && ball.y <= mouthBottom()) {
+      onGoal(match, 'you');
+      return;
+    }
+    // 边线反弹（门框外）。
+    if (ball.y - BALL.radius < PITCH.y) {
+      ball.y = PITCH.y + BALL.radius;
+      ball.vy = Math.abs(ball.vy) * 0.55;
+    }
+    if (ball.y + BALL.radius > PITCH.y + PITCH.height) {
+      ball.y = PITCH.y + PITCH.height - BALL.radius;
+      ball.vy = -Math.abs(ball.vy) * 0.55;
+    }
+    if (ball.x - BALL.radius < leftLine()) {
+      ball.x = leftLine() + BALL.radius;
+      ball.vx = Math.abs(ball.vx) * 0.55;
+    }
+    if (ball.x + BALL.radius > rightLine()) {
+      ball.x = rightLine() - BALL.radius;
+      ball.vx = -Math.abs(ball.vx) * 0.55;
+    }
+
+    // 门将碰球：扑救/挡下后往中路弹出（解围朝中场）。扑救半径 27 是身体挡球
+    // 半径 25（门将 14 + 球 11）加扑救伸展；慢球直接没收再大脚开出去。
+    for (const [keeper, isYou, saveCdKey, diveKey] of [
+      [match.keeperYou, true, 'keeperYouSaveCd', 'keeperYouDive'],
+      [match.keeperCpu, false, 'keeperCpuSaveCd', 'keeperCpuDive'],
+    ]) {
+      if (match[saveCdKey] > 0) continue;
+      const reach = KEEPER.radius + BALL.radius + (match[diveKey] > 0 ? KEEPER.diveReach : 0);
+      if (dist(keeper, ball) > reach) continue;
+      const towardGoal = isYou ? ball.vx < 0 : ball.vx > 0;
+      const ballSpeed = Math.hypot(ball.vx, ball.vy);
+      if (towardGoal && ballSpeed > 150) {
+        if (isYou) match.stats.youSaves += 1;
+        else match.stats.cpuSaves += 1;
+        match.events.push({ type: 'save', side: isYou ? 'you' : 'cpu' });
+      }
+      const out = norm(PITCH.x + PITCH.width / 2 - ball.x, goalCenterY() - ball.y);
+      const clearSpeed = Math.max(KEEPER.clearMinSpeed, ballSpeed * 0.45);
+      ball.vx = out.x * clearSpeed;
+      ball.vy = out.y * clearSpeed;
+      ball.x = keeper.x + out.x * (reach + 2);
+      ball.y = keeper.y + out.y * (reach + 2);
+      match[saveCdKey] = KEEPER.saveCooldownSeconds;
+      break;
+    }
+
+    // 自由球归属：慢球谁贴身谁拿；快球撞身体会偏转，不直接没收。
+    // 偏转只吃一次接触：偏转后给球 0.15 秒脱离时间，期间不再重复偏转。
+    // 否则球贴着防守队员身体每帧都偏转一次（实测一脚能偏 2–5 次），
+    // 速度被 0.85 连乘、方向被反复扭，射门就全死了。出脚后不设穿人窗口，
+    // 球一碰防守队员就正常偏转一次，防守强度靠站位不靠穿人。
+    if (ball.owner === null) {
+      const dp = dist(p, ball);
+      const da = dist(aiEnt, ball);
+      const sp = Math.hypot(ball.vx, ball.vy);
+      if (sp > 350 && ball.ignoreTimer <= 0) {
+        for (const e of [p, aiEnt]) {
+          if (e === (ball.lastShooter === 'you' ? p : ball.lastShooter === 'cpu' ? aiEnt : null)) continue;
+          if (dist(e, ball) < e.radius + BALL.radius) {
+            // 擦身偏转：球撞上防守队员身体后轻微折向、稍减速；
+            // 折向要小（±14°、0.85 倍速），否则站在射门线路上的 AI
+            // 会挡下几乎所有射门、比赛进不了球。
+            const ang = Math.atan2(ball.vy, ball.vx) + (random() * 2 - 1) * 0.25;
+            const ns = sp * 0.85;
+            ball.vx = Math.cos(ang) * ns;
+            ball.vy = Math.sin(ang) * ns;
+            ball.ignoreTimer = 0.15; // 脱离时间：球离开身体前不再重复偏转
+            break;
+          }
+        }
+      } else if (sp < 400) {
+        if (dp < BALL.dribbleDistance && dp <= da) ball.owner = 'you';
+        else if (da < BALL.dribbleDistance) ball.owner = 'cpu';
+      }
+    }
   }
-
-  collidePlayerBall(match.player, match.ball);
-  collidePlayerBall(match.ai, match.ball);
-
-  // 门将扑救要在球过线之前判,顺手把扑救记到扑出的那一方。
-  const savedByYou = keeperSave(match.keeperYou, match.ball, random);
-  const savedByCpu = savedByYou ? false : keeperSave(match.keeperCpu, match.ball, random);
-  if (savedByYou) {
-    match.stats.savesYou += 1;
-    match.events.push({ type: 'save' });
-  } else if (savedByCpu) {
-    match.stats.savesCpu += 1;
-    match.events.push({ type: 'save' });
+  // 带球时球不越出边线：球员贴线带球，球夹在球员与边线之间，不直接越过门线。
+  if (ball.owner !== null) {
+    ball.x = clamp(ball.x, PITCH.x + BALL.radius, PITCH.x + PITCH.width - BALL.radius);
+    ball.y = clamp(ball.y, PITCH.y + BALL.radius, PITCH.y + PITCH.height - BALL.radius);
+    // 门将没收：带球撞进门将身体范围（14+11）会被门将按住，没收后往中路解围。
+    // 否则球员可以把球扛过门将、贴着门线起脚，门将连碰球的机会都没有。
+    // 没收不吃扑救冷却：刚扑完一个球、马上又有人把球带到脸上，门将照样能按住。
+    for (const [keeper, isYou, saveKey, saveCdKey, diveKey] of [
+      [match.keeperYou, true, 'youSaves', 'keeperYouSaveCd', 'keeperYouDive'],
+      [match.keeperCpu, false, 'cpuSaves', 'keeperCpuSaveCd', 'keeperCpuDive'],
+    ]) {
+      // 扑救中（扑向带球人）手臂伸出 12px，够得更远。
+      const reach = KEEPER.radius + BALL.radius + (match[diveKey] > 0 ? KEEPER.diveReach : 0);
+      if (dist(keeper, ball) < reach) {
+        ball.owner = null;
+        const dir = norm(PITCH.x + PITCH.width / 2 - ball.x, goalCenterY() - ball.y);
+        ball.vx = dir.x * KEEPER.clearMinSpeed;
+        ball.vy = dir.y * KEEPER.clearMinSpeed;
+        match.stats[saveKey] += 1;
+        match[saveCdKey] = KEEPER.saveCooldownSeconds;
+        match.events.push({ type: 'save', side: isYou ? 'you' : 'cpu' });
+        break;
+      }
+    }
   }
-
-  const scorer = stepBall(match, dt);
-  if (scorer) onGoal(match, scorer);
-
-  // 球的拖影,渲染用。
-  match.ball.trail.push({ x: match.ball.x, y: match.ball.y });
-  if (match.ball.trail.length > 8) match.ball.trail.shift();
-
-  return match.events;
 }
 
-export function matchResult(match) {
-  if (match.score.you > match.score.cpu) return 'win';
-  if (match.score.you < match.score.cpu) return 'lose';
-  return 'draw';
+// 两具身体重叠时沿连线推开，按权重分摊。
+function separateBodies(a, b, aWeight, bWeight) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const d = Math.hypot(dx, dy);
+  const min = a.radius + b.radius;
+  if (d >= min || d === 0) return;
+  const nx = dx / d;
+  const ny = dy / d;
+  const overlap = min - d;
+  a.x -= nx * overlap * aWeight;
+  a.y -= ny * overlap * aWeight;
+  b.x += nx * overlap * bWeight;
+  b.y += ny * overlap * bWeight;
 }
 
-export function formatClock(seconds) {
-  const total = Math.max(0, Math.ceil(seconds));
-  const minutes = Math.floor(total / 60);
-  const rest = total % 60;
-  return `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`;
+// 门将被推出去后拉回自家门前一带（迎出范围以内）。
+function clampKeeperZone(keeper, isYou) {
+  const homeX = isYou ? leftLine() + KEEPER.homeOffset : rightLine() - KEEPER.homeOffset;
+  if (isYou) keeper.x = clamp(keeper.x, homeX - 10, homeX + KEEPER.stepOutMax + 6);
+  else keeper.x = clamp(keeper.x, homeX - (KEEPER.stepOutMax + 6), homeX + 10);
+  keeper.y = clamp(keeper.y, PITCH.y + keeper.radius, PITCH.y + PITCH.height - keeper.radius);
+}
+
+// 门将：跟球 y（带反应延迟与误差），球在门框带之外可迎出，门框高度带内
+// 贴线时守住门线不迎出（第 8 轮改动二）。来球快且朝门来时扑救。
+function updateKeeper(match, keeper, isYou, dt, random) {
+  const ball = match.ball;
+  const cy = goalCenterY();
+  const homeX = isYou ? leftLine() + KEEPER.homeOffset : rightLine() - KEEPER.homeOffset;
+  const react = isYou ? KEEPER.reactSeconds : KEEPER.reactSecondsCpu;
+  const error = isYou ? KEEPER.trackError : KEEPER.trackErrorCpu;
+  const speed = isYou ? KEEPER.speed : KEEPER.speedCpu;
+  const reactKey = isYou ? 'keeperYouReact' : 'keeperCpuReact';
+  const targetKey = isYou ? 'keeperYouTargetY' : 'keeperCpuTargetY';
+  const diveKey = isYou ? 'keeperYouDive' : 'keeperCpuDive';
+  const diveXKey = isYou ? 'keeperYouDiveX' : 'keeperCpuDiveX';
+  const diveYKey = isYou ? 'keeperYouDiveY' : 'keeperCpuDiveY';
+
+  const errorKey = isYou ? 'keeperYouError' : 'keeperCpuError';
+  match[reactKey] -= dt;
+  if (match[reactKey] <= 0) {
+    // 读球路：自由球朝门飞来时，预判它到门线时的 y（带反应误差）。
+    // 带球时不预判：球速等于持球人速度，身体碰撞和转向会让球速抖动，
+    // 预判会把门将带偏（实测会把门将带到 374 而球在 342）；带球直接跟球 y。
+    // 只预判快球：慢球远射（<400）门将只跟当前球 y，读不到远角落点，
+    // 远射才有机会进；快球才值得预判落点。
+    let aimY = ball.y;
+    const ballSpeed = Math.hypot(ball.vx, ball.vy);
+    const towardGoal = isYou ? ball.vx < -80 : ball.vx > 80;
+    if (ball.owner === null && towardGoal && ballSpeed > 400) {
+      const goalX = isYou ? leftLine() : rightLine();
+      const t = (goalX - ball.x) / ball.vx;
+      if (t > 0) aimY = ball.y + ball.vy * t;
+    }
+    match[targetKey] = clamp(aimY + (random() * 2 - 1) * error, PITCH.y + 20, PITCH.y + PITCH.height - 20);
+    match[reactKey] = react;
+  }
+
+  // 扑救触发：自由球朝门飞来、速度够快、预判落点在门嘴附近。
+  const ballSpeed = Math.hypot(ball.vx, ball.vy);
+  const towardGoal = isYou ? ball.vx < -80 : ball.vx > 80;
+  const goalDistX = isYou ? ball.x - leftLine() : rightLine() - ball.x;
+  const goalX = isYou ? leftLine() : rightLine();
+  let crossY = ball.y;
+  if (towardGoal && ball.vx !== 0) {
+    const t = (goalX - ball.x) / ball.vx;
+    if (t > 0) crossY = ball.y + ball.vy * t;
+  }
+  // 扑救触发：自由球朝门飞来、速度够快、预判落点在门嘴附近。
+  // 只在球快到门前时扑，远处慢球靠站位跟踪；扑向预判的过线点。
+  // 射门可以打断正在进行的扑向带球人的扑救：持球人出脚瞬间，
+  // 门将必须改扑预判的过线点，否则会扑向球的旧位置、眼睁睁看球飞过去。
+  const timeToLine = towardGoal && ball.vx !== 0 ? goalDistX / Math.abs(ball.vx) : Infinity;
+  if (
+    ball.owner === null &&
+    towardGoal &&
+    ballSpeed > 250 &&
+    goalDistX < 300 &&
+    timeToLine < 0.7 &&
+    Math.abs(crossY - cy) < PITCH.goalMouth / 2 + 40
+  ) {
+    match[diveKey] = 0.35;
+    match[diveXKey] = goalX + (isYou ? 8 : -8);
+    match[diveYKey] = clamp(crossY, PITCH.y + 20, PITCH.y + PITCH.height - 20);
+  } else if (
+    match[diveKey] <= 0 &&
+    ball.owner === (isYou ? 'cpu' : 'you') &&
+    goalDistX < 150 &&
+    dist(keeper, ball) < 70
+  ) {
+    // 扑向带球人：持球人贴到门前 70px 内，门将扑上去按球（扑救速度 340、
+    // 扑救半径 37），否则站位跟踪永远差 25–30px、够不着没收。
+    match[diveKey] = 0.35;
+    match[diveXKey] = ball.x;
+    match[diveYKey] = ball.y;
+  }
+
+  let tx;
+  let ty = match[targetKey];
+  if (match[diveKey] > 0) {
+    match[diveKey] -= dt;
+    tx = match[diveXKey];
+    ty = match[diveYKey];
+    const d = norm(tx - keeper.x, ty - keeper.y);
+    const dd = Math.hypot(tx - keeper.x, ty - keeper.y);
+    const sp = Math.min(KEEPER.diveSpeed, dd / Math.max(dt, 1e-4));
+    keeper.vx = d.x * sp;
+    keeper.vy = d.y * sp;
+  } else {
+    // 迎出：球在门框带之外（|y-342| > 55）且距门 170 内，最多迎出 16px；
+    // 球在门框高度带内贴线（距门线 < 140）时守住门线。
+    // 持球人突到门前 120px 内时，门将迎上去封堵：只站门线的话，
+    // 球到门将身前 20 多 px 处门将就够不着（身体半径 25），会被贴线起脚。
+    // 迎到球门线内侧 6px 处，身体刚好能按住球，最多迎出 48px。
+    const inMouthBand = Math.abs(ball.y - cy) <= PITCH.goalMouth / 2;
+    const nearLine = goalDistX < 140;
+    const moveSpeed = speed;
+    const canStepOut = !inMouthBand || !nearLine;
+    const rushOut = ball.owner === (isYou ? 'cpu' : 'you') && goalDistX < 120;
+    if (rushOut) {
+      tx = clamp(ball.x + (isYou ? -6 : 6), homeX - 48, homeX + 10);
+    } else if (canStepOut && goalDistX < KEEPER.stepOutDistance && Math.abs(ball.y - cy) > 40) {
+      tx = isYou ? homeX + KEEPER.stepOutMax : homeX - KEEPER.stepOutMax;
+    } else {
+      tx = homeX;
+    }
+    const d = norm(tx - keeper.x, ty - keeper.y);
+    const dd = Math.hypot(tx - keeper.x, ty - keeper.y);
+    const sp = Math.min(moveSpeed, dd / Math.max(dt, 1e-4));
+    keeper.vx = d.x * sp;
+    keeper.vy = d.y * sp;
+  }
+  keeper.x += keeper.vx * dt;
+  keeper.y += keeper.vy * dt;
+  if (match[diveKey] > 0) {
+    // 扑救中不锁在家门口，让门将扑出去；只别出界。
+    keeper.x = clamp(keeper.x, PITCH.x + keeper.radius, PITCH.x + PITCH.width - keeper.radius);
+  } else if (isYou) {
+    keeper.x = clamp(keeper.x, homeX - 10, homeX + KEEPER.stepOutMax + 6);
+  } else {
+    keeper.x = clamp(keeper.x, homeX - (KEEPER.stepOutMax + 6), homeX + 10);
+  }
+  keeper.y = clamp(keeper.y, PITCH.y + keeper.radius, PITCH.y + PITCH.height - keeper.radius);
 }
